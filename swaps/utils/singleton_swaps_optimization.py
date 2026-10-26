@@ -159,6 +159,7 @@ __C.MATCH_FEATURES_KWARGS.denoise.clean.at = "consensus"
 __C.MATCH_FEATURES_KWARGS.denoise.clean.threshold = 0
 __C.MATCH_FEATURES_KWARGS.denoise.clean.remove_kwargs = ConfigurationNode()
 __C.MATCH_FEATURES_KWARGS.denoise.clean.remove_kwargs.min_size = 3
+__C.MATCH_FEATURES_KWARGS.denoise.raw_curve_smooth_sigma = 1.0  # non-IMS (match_features_non_ims) only -- gaussian sigma applied to each run's 1D activation curve before alignment (per_run_denoised_curves), i.e. everything that feeds the reference template, the NCC shift search, template_matching_score and the consensus average; the decoy paths inherit it. The sparse-solve curves are mostly zero frames with run-specific zero patterns, so aligning on them directly yields noisy shifts and depressed scores for true matches. Only consulted when smooth.at != "raw" (a staged raw smooth takes precedence, using its sigma's first element); 0 disables and restores raw-curve alignment. IMS code never reads this key, and intensity_sum always stays on the raw curves.
 __C.MATCH_FEATURES_KWARGS.denoise.log_transform = ConfigurationNode()
 __C.MATCH_FEATURES_KWARGS.denoise.log_transform.enabled = True
 __C.MATCH_FEATURES_KWARGS.peak_consensus_kwargs = ConfigurationNode()
@@ -202,7 +203,7 @@ __C.MATCH_FEATURES_KWARGS.consensus_decoy_kwargs.bbox_noise_template_frac = 0.2 
 __C.MATCH_FEATURES_KWARGS.debug_limit_mz = 0  # 0 = disabled; otherwise limit to first N mz_rank values
 __C.MATCH_FEATURES_KWARGS.debug_limit_runs = 0  # 0 = disabled; otherwise limit to first N runs
 __C.MATCH_FEATURES_KWARGS.debug_timing = True  # log per-mz and per-batch timing information
-__C.MATCH_FEATURES_KWARGS.alignment_method = "xcorr"  # xcorr is the first-stage non-IMS lag estimate
+__C.MATCH_FEATURES_KWARGS.alignment_method = "template_match"  # "template_match": sliding-window ZNCC of anchor-centred reference template against each run's curve (analog of IMS template_match). "cowarp": DTW-based warp via cowarp library (rarely used, non-IMS-specific). "xcorr": global cross-correlation shift within +/-xcorr_max_lag (estimate_rt_shift_xcorr); with broad_alignment.enabled and a broad shift available for a run, falls through to the constrained template-match search (no windowed-xcorr analog).
 __C.MATCH_FEATURES_KWARGS.xcorr_max_lag = 20  # max allowed lag in frames for cross-correlation
 __C.MATCH_FEATURES_KWARGS.cowarp_auto_segment = False
 __C.MATCH_FEATURES_KWARGS.cowarp_num_intervals = None
@@ -215,6 +216,10 @@ __C.MATCH_FEATURES_KWARGS.cowarp_filter_func_params = 3
 __C.MATCH_FEATURES_KWARGS.cowarp_process_filtered_signals = False
 __C.MATCH_FEATURES_KWARGS.cowarp_min_interval_length = None
 __C.MATCH_FEATURES_KWARGS.cowarp_verbose = False
+__C.MATCH_FEATURES_KWARGS.quant_denoise = ConfigurationNode()
+__C.MATCH_FEATURES_KWARGS.quant_denoise.smooth_sigma = 0.0   # Gaussian sigma in frames; 0 = disabled
+__C.MATCH_FEATURES_KWARGS.quant_denoise.threshold = None     # absolute intensity threshold; None = disabled
+__C.MATCH_FEATURES_KWARGS.quant_denoise.min_width = None     # minimum connected-region width in frames; None = disabled
 
 __C.FDR = ConfigurationNode()
 __C.FDR.ENABLED = True  # if False, skip Mokapot/percolator FDR control entirely; pp_match_target_filtered is pp_match_target with only intensity filtering (FDR.INT_THRES) applied
@@ -229,3 +234,10 @@ __C.FDR.MOKAPOT_TRUSTED.MODEL_TYPE = "percolator"  # "percolator" (mokapot's sto
 __C.FDR.MOKAPOT_TRUSTED.DECOY_TARGET_RATIO = 1.0  # decoys sampled per MS/MS-trusted target for training (1.0 = balanced)
 __C.FDR.MOKAPOT_TRUSTED.DECOY_MSMS_ONLY = False  # if True, restrict training decoys to those generated at MS/MS-confirmed slots instead of the full decoy pool (see select_trusted_training_rows) -- shrinks the decoy pool to roughly 1 per trusted target, so DECOY_TARGET_RATIO > 1 will typically fall back to using all available decoys
 __C.FDR.MOKAPOT_TRUSTED.SEED = 0  # decoy subsampling / supervised class_weight CV fold shuffling random seed
+
+__C.PIPECHO = ConfigurationNode()
+__C.PIPECHO.ENABLED = False
+__C.PIPECHO.SELECT_BY = "random"  # "random", or a column name in evidence
+__C.PIPECHO.SELECT_DESCENDING = True  # ignored when SELECT_BY is "random"
+__C.PIPECHO.N_PER_RUN = 500
+__C.PIPECHO.SEED = 0

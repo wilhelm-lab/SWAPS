@@ -408,22 +408,52 @@ def detect_1d_peak_with_watershed(
     h_rel: float = 0.15,
     norm_percentile: int = 95,
     min_basin_intensity_frac: float = 0.02,
-    smooth_sigma: float = 1.0,
     coordinates: Optional[np.ndarray] = None,
     use_competing_peaks: bool = True,
     compactness: float = 0.0,
     normalize_before_hmaxima: bool = True,
     visualize: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[int]]:
-    """
+    """Detect peaks in a 1D curve using the watershed algorithm.
+
+    1D analog of detect_2d_peak_with_watershed.
+
+    Parameters
+    ----------
+    curve : np.ndarray
+        The denoised curve in which to detect peaks. Must be pre-processed by
+        the caller (log2(1+x)-transformed, smoothed in linear space) — analog
+        of the consensus_denoised image passed to detect_2d_peak_with_watershed.
+    int_threshold : float
+        Threshold in the curve's own units to create the signal mask.
+    h_rel : float
+        Prominence threshold for h-maxima: a peak must rise >= h_rel x
+        norm_percentile of the signal above its surrounding saddle.
+    norm_percentile : int
+        Percentile of in-mask intensity used to normalise before h-maxima.
+    min_basin_intensity_frac : float
+        1D-specific noise-floor filter: basins whose total curve intensity
+        is below this fraction of the total signal intensity are discarded.
+    coordinates : np.ndarray or None
+        Guided mode: seed frame index. None = auto-detect.
+    use_competing_peaks : bool
+        Allow competing peaks within the same signal segment.
+    compactness : float
+        Watershed compactness (see detect_2d_peak_with_watershed).
+    normalize_before_hmaxima : bool
+        If True, h-maxima runs on curve / norm_percentile so h_rel is a
+        fraction of dynamic range. If False, h_rel is an absolute threshold.
+
     Returns
     -------
     peaks_out : np.ndarray[int], shape (n_peaks,)
-        Frame indices of peaks (argmax of original curve within each basin).
+        Frame indices of peaks (argmax of curve within each basin).
     labels : np.ndarray[int32], shape (len(curve),)
         Per-frame basin label after noise-floor filtering; 0 = background.
-    curve_log : np.ndarray
-        Log10-transformed curve used for segmentation (analog of image in 2-D).
+    curve_denoised : np.ndarray
+        The pre-processed curve as passed in — log2(1+x)-transformed and
+        smoothed in linear space; analog of consensus_denoised returned by
+        segment_consensus_from_aligned for downstream visualisation.
     labels_multi_markers : np.ndarray[int32]
         Full watershed with all markers before region selection / noise filtering.
     snapped_seed : int or None
@@ -437,26 +467,20 @@ def detect_1d_peak_with_watershed(
     if n == 0:
         return _empty_peaks, _empty_labels, np.zeros(n), _empty_labels, None
 
-    # 1D-specific: internal log10 transform
-    curve_log = np.where(curve > 0, np.log10(curve), 0.0)
+    if curve.max() < int_threshold:
+        return _empty_peaks, _empty_labels, curve, _empty_labels, None
 
-    mask_signal = curve_log >= int_threshold
+    # mask from the pre-processed curve so watershed basin boundaries are decided
+    # by the flood surface, not by zero frames punching holes in connected regions
+    mask_signal = curve >= int_threshold
     if not mask_signal.any():
-        return _empty_peaks, _empty_labels, curve_log, _empty_labels, None
-
-    # 1D-specific: Gaussian smoothing before h-maxima and watershed
-    smoothed = (
-        gaussian_filter1d(curve_log, sigma=float(smooth_sigma), mode="nearest")
-        if smooth_sigma > 0
-        else curve_log.copy()
-    )
+        return _empty_peaks, _empty_labels, curve, _empty_labels, None
 
     if normalize_before_hmaxima:
-        # percentile from smoothed[mask_signal]: same array and population as h_maxima/watershed
-        pN = float(np.percentile(smoothed[mask_signal], norm_percentile))
-        _hmaxima_curve = smoothed / pN if pN > 0 else smoothed
+        pN = float(np.percentile(curve[mask_signal], norm_percentile))
+        _hmaxima_curve = curve / pN if pN > 0 else curve
     else:
-        _hmaxima_curve = smoothed
+        _hmaxima_curve = curve
 
     _coords_provided = coordinates is not None
     snapped_seed: Optional[int] = int(coordinates[0]) if coordinates is not None else None
@@ -464,17 +488,17 @@ def detect_1d_peak_with_watershed(
     if coordinates is None:
         hmax = h_maxima(_hmaxima_curve, h=h_rel) & mask_signal
         if not hmax.any():
-            return _empty_peaks, _empty_labels, curve_log, _empty_labels, None
+            return _empty_peaks, _empty_labels, curve, _empty_labels, None
         peak_label_arr, n_peaks = ndi.label(hmax)
         coordinates = np.array(
-            [np.argmax(np.where(peak_label_arr == k, smoothed, -np.inf)) for k in range(1, n_peaks + 1)],
+            [np.argmax(np.where(peak_label_arr == k, curve, -np.inf)) for k in range(1, n_peaks + 1)],
             dtype=np.int32,
         )
         if coordinates.size > 0:
             snapped_seed = int(coordinates[0])
 
     if coordinates.size == 0:
-        return _empty_peaks, _empty_labels, curve_log, _empty_labels, snapped_seed
+        return _empty_peaks, _empty_labels, curve, _empty_labels, snapped_seed
 
     if snapped_seed is None:
         snapped_seed = int(coordinates[0])
@@ -487,7 +511,7 @@ def detect_1d_peak_with_watershed(
         if hmax_bg.any():
             _lbl_bg, _n_bg = ndi.label(hmax_bg)
             bg_peaks = np.array(
-                [np.argmax(np.where(_lbl_bg == k, smoothed, -np.inf)) for k in range(1, _n_bg + 1)],
+                [np.argmax(np.where(_lbl_bg == k, curve, -np.inf)) for k in range(1, _n_bg + 1)],
                 dtype=np.int32,
             )
         else:
@@ -511,7 +535,7 @@ def detect_1d_peak_with_watershed(
                 for i, p in enumerate(same_component_peaks):
                     cand_markers[p] = i + 1
                 candidate_labels = watershed(
-                    -smoothed, cand_markers, mask=component_mask, compactness=compactness
+                    -curve, cand_markers, mask=component_mask, compactness=compactness
                 ).astype(np.int32)
                 true_seed_label = candidate_labels[true_seed]
 
@@ -537,7 +561,6 @@ def detect_1d_peak_with_watershed(
             else:
                 same_component_peaks = np.empty(0, dtype=np.int32)
                 snapped_seed = int(coordinates[0])
-                # no markers set — mirrors 2D edge-case behavior
 
             if visualize:
                 _viz["true_seed"] = true_seed
@@ -551,7 +574,7 @@ def detect_1d_peak_with_watershed(
             marker_arr[int(idx)] = i + 1
 
     labels_multi_markers = watershed(
-        -smoothed, marker_arr, mask=mask_signal, compactness=compactness
+        -curve, marker_arr, mask=mask_signal, compactness=compactness
     ).astype(np.int32)
 
     if use_competing_peaks and coordinates.shape[0] == 1:
@@ -593,10 +616,10 @@ def detect_1d_peak_with_watershed(
             for i, idx in enumerate(np.atleast_1d(indices)):
                 ax.axvline(idx, color=color, lw=lw, ls=ls, label=label if i == 0 else None)
 
-        axes[0].plot(x, curve_log)
+        axes[0].plot(x, curve)
         if _coords_provided:
             _vlines(axes[0], int(coordinates[0]), "red", lw=1.5, label="input seed")
-        axes[0].set_title("1. log curve + input seed", fontsize=8)
+        axes[0].set_title("1. denoised curve (log2(1+x)) + input seed", fontsize=8)
         axes[0].legend(fontsize=6)
 
         axes[1].fill_between(x, 0, mask_signal.astype(float), alpha=0.3, color="cyan")
@@ -604,13 +627,13 @@ def detect_1d_peak_with_watershed(
         axes[1].set_title("2. Signal mask (>= threshold)", fontsize=8)
 
         if _viz:
-            axes[2].plot(x, smoothed, label="smoothed")
+            axes[2].plot(x, curve, label="denoised")
             _vlines(axes[2], _viz["bg_peaks"], "orange", lw=0.8, ls=":", label="bg peaks")
             _vlines(axes[2], _viz["same_component_peaks"], "cyan", lw=1, ls="--", label="same segment")
             axes[2].axvline(_viz["true_seed"], color="red", lw=1.5, label="true seed")
             axes[2].axvline(_viz["snapped_seed"], color="lime", lw=1.5, label="snapped seed")
         else:
-            axes[2].plot(x, smoothed)
+            axes[2].plot(x, curve)
         axes[2].set_title("3. bg peaks (same segment)", fontsize=8)
         axes[2].legend(fontsize=6)
 
@@ -627,13 +650,13 @@ def detect_1d_peak_with_watershed(
 
         fig.suptitle(
             f"detect_1d_peak_with_watershed  |  int_threshold={int_threshold}  "
-            f"h_rel={h_rel}  norm_percentile={norm_percentile}  smooth_sigma={smooth_sigma}",
+            f"h_rel={h_rel}  norm_percentile={norm_percentile}",
             fontsize=9,
         )
         fig.tight_layout()
         plt.show()
 
-    return peaks_out, labels, curve_log, labels_multi_markers, snapped_seed
+    return peaks_out, labels, curve, labels_multi_markers, snapped_seed
 
 
 def calculate_peak_property_from_labels_and_image(

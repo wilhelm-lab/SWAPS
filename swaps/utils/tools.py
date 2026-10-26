@@ -228,15 +228,20 @@ def load_mzml(msconvert_file: str, unify_format: bool = False) -> pd.DataFrame:
             )
             df_ms1["MS1_frame_idx"] = range(len(df_ms1))
         Logger.info("Saving data to pickle file")
-        df_ms1.to_pickle(msconvert_file[:-5] + ".pkl")
+        try:
+            df_ms1.to_pickle(msconvert_file[:-5] + ".pkl")
+        except PermissionError:
+            Logger.warning("Cannot write pickle cache next to mzML (read-only directory) — skipping cache.")
 
     else:
         raise ValueError("File format not supported")
-    if not os.path.isfile(msconvert_file_base + "_MS1Scans_NoArray.csv"):
+    csv_path = msconvert_file_base + "_MS1Scans_NoArray.csv"
+    if not os.path.isfile(csv_path):
         ms1cans_no_array = df_ms1.iloc[:, 1:5].copy()
-        ms1cans_no_array.to_csv(
-            path_or_buf=msconvert_file_base + "_MS1Scans_NoArray.csv", index=False
-        )
+        try:
+            ms1cans_no_array.to_csv(path_or_buf=csv_path, index=False)
+        except PermissionError:
+            Logger.warning("Cannot write MS1Scans CSV next to mzML (read-only directory) — skipping.")
     return df_ms1
 
 

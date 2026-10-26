@@ -280,8 +280,25 @@ def get_pept_act_from_parquet(
     if use_group_window and _group_rt_left in row.columns:
         rt_start = row[_group_rt_left].values[0]
         rt_end = row[f"MS1_frame_idx_right_group_ref_{run_name}"].values[0]
-        im_start = row[f"mobility_values_index_left_group_ref_{run_name}"].values[0]
-        im_end = row[f"mobility_values_index_right_group_ref_{run_name}"].values[0]
+        im_left_col = f"mobility_values_index_left_group_ref_{run_name}"
+        im_right_col = f"mobility_values_index_right_group_ref_{run_name}"
+    else:
+        rt_start = row[f"MS1_frame_idx_left_ref_{run_name}"].values[0]
+        rt_end = row[f"MS1_frame_idx_right_ref_{run_name}"].values[0]
+        im_left_col = f"mobility_values_index_left_ref_{run_name}"
+        im_right_col = f"mobility_values_index_right_ref_{run_name}"
+    # non-ims data: dict_ref has no mobility window columns and the activation
+    # parquet no im_idx column -- collapse the IM axis to a single index-0 row.
+    im_exp_col = f"{run_name}_mobility_values_index_exp"
+    has_ims = (
+        im_left_col in row.columns
+        and im_right_col in row.columns
+        and im_exp_col in row.columns
+        and "im_idx" in act_df.columns
+    )
+    if has_ims:
+        im_start = row[im_left_col].values[0]
+        im_end = row[im_right_col].values[0]
     else:
         if "im_idx" not in act_df.columns:
             act_df = act_df.copy()
@@ -294,11 +311,14 @@ def get_pept_act_from_parquet(
         if row[f"{run_name}_MS1_frame_idx_exp"].values[0] > rt_start
         else ((rt_start + rt_end) // 2 - rt_start)
     )
-    im_exp_center = (
-        (row[f"{run_name}_mobility_values_index_exp"].values[0] - im_start)
-        if row[f"{run_name}_mobility_values_index_exp"].values[0] > im_start
-        else ((im_start + im_end) // 2 - im_start)
-    )
+    if has_ims:
+        im_exp_center = (
+            (row[im_exp_col].values[0] - im_start)
+            if row[im_exp_col].values[0] > im_start
+            else ((im_start + im_end) // 2 - im_start)
+        )
+    else:
+        im_exp_center = 0
     pept_act = parquet_df_to_dense_frame(act_df, (rt_start, rt_end), (im_start, im_end))
 
     if shape is not None:

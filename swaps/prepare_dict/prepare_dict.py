@@ -646,7 +646,7 @@ def dict_add_confounding_groups(
             im_overlap = (im_left[ni] <= im_right[i]) & (im_left[i] <= im_right[ni])
             confounders[i] = mz_ranks[ni[charge_match & rt_overlap & im_overlap]]
         else:
-            confounders[i] = mz_ranks[ni[rt_overlap]]
+            confounders[i] = mz_ranks[ni[charge_match & rt_overlap]]
 
     result = maxquant_dict_df.copy()
     result["confounders"] = pd.Series(confounders, index=orig_index)
@@ -2461,13 +2461,12 @@ def pivot_psm_by_mz_rank(
     pivot_rt.fillna(
         0, inplace=True
     )  # fill missing RT with 0, can be changed to other value if needed
-    pivot_mobility = metrics_summary.pivot(
-        index=id_cols, columns="Raw file", values=mobility_col
-    )
-    pivot_mobility.columns = [f"{col}_1K0" for col in pivot_mobility.columns]
-    pivot_mobility.fillna(
-        0, inplace=True
-    )  # fill missing mobility with 0, can be changed to other value if needed
+    if cfg.USE_IMS:
+        pivot_mobility = metrics_summary.pivot(
+            index=id_cols, columns="Raw file", values=mobility_col
+        )
+        pivot_mobility.columns = [f"{col}_1K0" for col in pivot_mobility.columns]
+        pivot_mobility.fillna(0, inplace=True)
 
     # reference_score: the is_global_best row's own Score -- exactly one such
     # row per id_cols group (see Step 1 above), so this is a plain reindex.
@@ -2479,9 +2478,11 @@ def pivot_psm_by_mz_rank(
 
     # --- Step 5: Combine everything ---
     # join=inner ensures we keep only rows consistent across pivots
-    result_df = pd.concat(
-        [pivot_status, pivot_rt, pivot_mobility, reference_score], axis=1
-    )
+    parts = [pivot_status, pivot_rt]
+    if cfg.USE_IMS:
+        parts.append(pivot_mobility)
+    parts.append(reference_score)
+    result_df = pd.concat(parts, axis=1)
 
     # --- Step 6: Validation ---
     ref_counts = (pivot_status == "Reference").sum(axis=1)
