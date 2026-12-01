@@ -30,6 +30,11 @@ from sklearn.model_selection import train_test_split
 from sklearn.linear_model import LinearRegression
 from peptdeep.pretrained_models import ModelManager
 from .search_engine_output_parser import sage_parser
+from .rt_alignment import (
+    add_per_run_rt_windows,
+    align_evidence_rt,
+    fit_run_rt_offsets,
+)
 
 Logger = logging.getLogger(__name__)
 
@@ -1613,7 +1618,10 @@ def construct_dict_from_search_pivoted(
     # rt_values_df: pd.DataFrame,
     # mobility_values_df: pd.DataFrame,
     n_blocks_by_pept: int = 1,
+    rt_offsets_path: Optional[str] = None,
 ):
+    """rt_offsets_path: where to write the fitted per-run RT offset curve
+    (long table) when PREPARE_DICT.REF.RT_ALIGN is enabled."""
 
     evidence_cleaned = cleanup_maxquant(
         evidence,
@@ -1649,8 +1657,24 @@ def construct_dict_from_search_pivoted(
             )
             evidence_cleaned = evidence_cleaned[~still_null]
     evidence_pivoted = pivot_psm_by_mz_rank(evidence_cleaned)
+    rt_align_cfg = cfg_prepare_dict.REF.RT_ALIGN
+    rt_offsets = None
+    evidence_for_range = evidence_cleaned
+    if rt_align_cfg.ENABLED:
+        rt_offsets = fit_run_rt_offsets(
+            evidence_cleaned,
+            bin_width=float(rt_align_cfg.BIN_WIDTH),
+            min_runs=int(rt_align_cfg.MIN_RUNS),
+            smooth_bins=int(rt_align_cfg.SMOOTH_BINS),
+            min_bin_anchors=int(rt_align_cfg.MIN_BIN_ANCHORS),
+        )
+        if rt_offsets_path is not None:
+            rt_offsets.to_frame().to_parquet(rt_offsets_path, index=False)
+        # window stats (apex spread, centre) in consensus time; the pivoted
+        # per-run {run}_RT columns above keep each run's raw RT
+        evidence_for_range = align_evidence_rt(evidence_cleaned, rt_offsets)
     evidence_group_summary = get_rt_im_range(
-        evidence_cleaned,
+        evidence_for_range,
         id_cols=["Sequence", "Modifications", "Charge", "Proteins"],
         summarize_without_match=cfg_prepare_dict.REF.SUMMARIZE_WITHOUT_MATCH,
         min_rt_range=float(cfg_prepare_dict.REF.MIN_RT_RANGE),
@@ -1681,6 +1705,12 @@ def construct_dict_from_search_pivoted(
         )
 
     evidence_group_summary = dict_add_mz_len(maxquant_dict_df=evidence_group_summary)
+    if rt_offsets is not None:
+        evidence_group_summary = add_per_run_rt_windows(
+            evidence_group_summary,
+            rt_offsets,
+            runs=evidence_cleaned["Raw file"].dropna().unique(),
+        )
 
     pept_batch_size = ceil(evidence_group_summary.shape[0] / n_blocks_by_pept) + 1
     evidence_group_summary["pept_batch_idx"] = (

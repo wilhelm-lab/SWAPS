@@ -45,6 +45,7 @@ from prepare_dict.prepare_dict import (
     dict_add_rt_index,
     filter_maxquant_by_ok,
 )
+from prepare_dict.rt_alignment import per_run_rt_col, with_run_rt_window
 from prepare_dict.search_engine_output_parser import sage_parser, fragpipe_psm_parser
 from postprocessing.rescore import (
     brew_with_percolator,
@@ -299,6 +300,7 @@ def opt_scan_by_scan(config_path: str):
             cfg_prepare_dict=cfg.PREPARE_DICT,
             evidence=evidence,  # type: ignore
             n_blocks_by_pept=1,
+            rt_offsets_path=os.path.join(cfg.RESULT_PATH, "rt_run_offsets.parquet"),
         )
         dict_ref.to_pickle(os.path.join(cfg.RESULT_PATH, "dict_ref.pkl"))
 
@@ -352,9 +354,14 @@ def opt_scan_by_scan(config_path: str):
                     "IM_search_right",
                     idx_suffix=f"_ref_{dir_wo_extension}",
                 )
+                # per-run window when PREPARE_DICT.REF.RT_ALIGN added one,
+                # else the shared RT_search_* window
                 dict_ref = dict_add_rt_index(
                     dict_ref,
                     ms1scans,
+                    mq_rt_left_col=per_run_rt_col(dict_ref, dir_wo_extension, "RT_search_left"),
+                    mq_rt_center_col=per_run_rt_col(dict_ref, dir_wo_extension, "RT_search_center"),
+                    mq_rt_right_col=per_run_rt_col(dict_ref, dir_wo_extension, "RT_search_right"),
                     idx_suffix=f"_ref_{dir_wo_extension}",
                 )
                 # coSWA: group-window frame/IM indices for confounder-group
@@ -376,9 +383,9 @@ def opt_scan_by_scan(config_path: str):
                     dict_ref = dict_add_rt_index(
                         dict_ref,
                         ms1scans,
-                        mq_rt_left_col="GroupRT_search_left",
+                        mq_rt_left_col=per_run_rt_col(dict_ref, dir_wo_extension, "GroupRT_search_left"),
                         mq_rt_center_col=None,
-                        mq_rt_right_col="GroupRT_search_right",
+                        mq_rt_right_col=per_run_rt_col(dict_ref, dir_wo_extension, "GroupRT_search_right"),
                         idx_suffix=f"_group_ref_{dir_wo_extension}",
                     )
                 # added_im_and_rt_index = True
@@ -415,7 +422,9 @@ def opt_scan_by_scan(config_path: str):
                 ms1scans=ms1scans,
                 parquet_file_stem=os.path.join(act_dir, "swa"),
                 batch_scan_indices=batch_scan_indices,
-                maxquant_result_ref_with_im_index_sortmz=dict_ref,
+                maxquant_result_ref_with_im_index_sortmz=with_run_rt_window(
+                    dict_ref, dir_wo_extension
+                ),
                 mobility_values=mobility_values_df,
                 # cutoff=cutoff,
                 delta_mobility_thres=cfg.OPTIMIZATION.DELTA_MOBILITY_INDEX_THRES,

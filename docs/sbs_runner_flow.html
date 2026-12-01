@@ -287,6 +287,9 @@ flowchart TD
     EXCL{"EXCLUDE_DATASET_NAME set?"}
     EXCLY["drop excluded raw files"]
     EXCLN["keep all raw files"]
+    RTAL{"PREPARE_DICT.REF.RT_ALIGN.ENABLED?"}
+    RTALY["fit per-run RT offsets from MS/MS IDs<br/>RT_search_* built in consensus time<br/>+ per-run RT_search_* window columns<br/>write rt_run_offsets.parquet"]
+    RTALN["one shared RT_search_* window<br/>for all runs"]
     BUILD["construct_dict_from_search_pivoted<br/>write dict_ref.pkl"]
   end
 
@@ -297,10 +300,10 @@ flowchart TD
     USEIMS{"USE_IMS?"}
     NOTIMPL["NotImplementedError<br/>mzML path unimplemented"]
     LOADD["load .d via AlphaTims<br/>export ms1scans + mobility values"]
-    ADDIDX["add per-run RT/IM index columns"]
+    ADDIDX["add per-run RT/IM index columns<br/>(from the run's own RT window if RT_ALIGN)"]
     COSWACOL{"GroupIM_search_left present?<br/>coSWA columns built upstream"}
     COSWAIDX["also index group-window RT/IM<br/>for confounder members"]
-    SOLVE["process_frames_parallel<br/>sparse-code every MS1 frame<br/>batched over OPTIMIZATION.N_BATCH"]
+    SOLVE["process_frames_parallel<br/>sparse-code every MS1 frame<br/>batched over OPTIMIZATION.N_BATCH<br/>candidates filtered by the run's RT window"]
     MERGEC{"MERGE_CONFOUNDERS.ENABLED?"}
     MERGECY["co-eluting isobaric candidates<br/>solved jointly (coSWA)"]
     MERGECN["every candidate solved independently"]
@@ -385,8 +388,12 @@ flowchart TD
   OKN --> EXCL
   EXCL -->|yes| EXCLY
   EXCL -->|no| EXCLN
-  EXCLY --> BUILD
-  EXCLN --> BUILD
+  EXCLY --> RTAL
+  EXCLN --> RTAL
+  RTAL -->|yes| RTALY
+  RTAL -->|no| RTALN
+  RTALY --> BUILD
+  RTALN --> BUILD
   BUILD --> DICTREADY
   DICTREADY --> SWAGATE
   SWAGATE -->|false| SWAOFF
@@ -469,11 +476,11 @@ flowchart TD
   classDef terminal fill:#1f7a8c,stroke:#0d3d46,stroke-width:1.5px,color:#ffffff;
 
   class Start,DONE terminal
-  class D0,TS,NCPU,ENGINE,OK,EXCL,SWAGATE,USEIMS,MERGEC,BA,DECOYGATE,INTTHRES,OSM,FDREN,ALIGNFEAT,DELTAGATE,TRAINDATA,MSMSGATE cfgGate
+  class D0,TS,NCPU,ENGINE,OK,EXCL,RTAL,SWAGATE,USEIMS,MERGEC,BA,DECOYGATE,INTTHRES,OSM,FDREN,ALIGNFEAT,DELTAGATE,TRAINDATA,MSMSGATE cfgGate
   class DICTCHK,COSWACOL,NEXTD,BATBL,COSWAEXCL,IONQ stateGate
   class NOTIMPL warn
   class BUILD,ACTOUT,QUANTDIR,DICTREADY artifact
-  class LOADCFG,TSY,TSN,NCPUY,NCPUN,EVMQ,EVSAGE,EVFP,OKY,OKN,EXCLY,EXCLN,FDRRESUME,PERFILE,LOADD,ADDIDX,COSWAIDX,SOLVE,MERGECY,MERGECN,FFMPRE,BASKIP,BACALC,MATCH,DECOYY,DECOYN,FDRSTAGE,INTY,INTN,OSMY,OSMN,NOFDR,ALIGNY,ALIGNN,DELTAY,DELTAN,ALLSEMI,MSMSSEMI,MSMSSUP,QVAL,PIVOT,LFQ,COSWAEXCLY,RESULTAN,IONQY,IONQN step
+  class LOADCFG,TSY,TSN,NCPUY,NCPUN,EVMQ,EVSAGE,EVFP,OKY,OKN,EXCLY,EXCLN,RTALY,RTALN,FDRRESUME,PERFILE,LOADD,ADDIDX,COSWAIDX,SOLVE,MERGECY,MERGECN,FFMPRE,BASKIP,BACALC,MATCH,DECOYY,DECOYN,FDRSTAGE,INTY,INTN,OSMY,OSMN,NOFDR,ALIGNY,ALIGNN,DELTAY,DELTAN,ALLSEMI,MSMSSEMI,MSMSSUP,QVAL,PIVOT,LFQ,COSWAEXCLY,RESULTAN,IONQY,IONQN step
 </pre>
     </div>
     <p class="diagram-caption">Scroll horizontally / pinch-zoom on the panel above — the graph is wide by design, it mirrors six sequential stages left to bottom.</p>
@@ -511,6 +518,8 @@ flowchart TD
         <tr><td class="key">PREPARE_DICT.MERGE_CONFOUNDERS.ENABLED</td><td class="default">False</td><td class="effect">Turns on coSWA: co-eluting isobaric candidates get merged into one confounder group, later solved jointly in SWA and quantified with per-member role/anchor snapping in match_features.</td></tr>
         <tr><td class="key">PREPARE_DICT.RT_REF / IM_REF</td><td class="default">pred / ref</td><td class="effect">Reference RT from a PeptDeep prediction; reference IM taken directly from search-engine output.</td></tr>
         <tr><td class="key">PREPARE_DICT.REF.MIN_RT_RANGE</td><td class="default">0.0 (disabled)</td><td class="effect">Minimum <code>RT_search_right - RT_search_left</code> (same unit as <code>RT_search_*</code>). Narrower windows from <code>get_rt_im_range</code> are re-set to <code>RT_search_center &plusmn; MIN_RT_RANGE/2</code> before confounder-group unions are built.</td></tr>
+        <tr><td class="key">PREPARE_DICT.REF.RT_ALIGN.ENABLED</td><td class="default">False</td><td class="effect">Fits each run's RT offset from a consensus time axis (MS/MS PSMs of peptides in &ge; <code>MIN_RUNS</code> runs; per-bin median residual, mean 0 across runs) and writes it to <code>rt_run_offsets.parquet</code>. <code>get_rt_im_range</code> then runs on offset-corrected RTs, so <code>RT_search_*</code> is in consensus time and no longer widened by run drift. Each run also gets <code>{run}_RT_search_left/center/right</code> (and <code>{run}_GroupRT_search_*</code> under coSWA) = consensus window + that run's offset. Stage 2 uses them for the SWA candidate filter and for <code>MS1_frame_idx_*_ref_{run}</code>, so Stage 3 crops each run's image from its own window. Broad-alignment calibration/lookup keep using consensus <code>RT_search_center</code>.</td></tr>
+        <tr><td class="key">PREPARE_DICT.REF.RT_ALIGN.BIN_WIDTH / MIN_RUNS / SMOOTH_BINS / MIN_BIN_ANCHORS</td><td class="default">0.25 / 3 / 3 / 20</td><td class="effect">Offset curve: consensus-RT bin width (min); runs a peptide needs MS/MS IDs in to be an anchor; rolling-mean window in bins; per-run anchors a bin needs, else it takes the nearest supported bin's offset (flat at gradient edges).</td></tr>
       </tbody>
     </table>
   </div>

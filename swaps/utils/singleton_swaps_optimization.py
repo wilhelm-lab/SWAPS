@@ -62,6 +62,12 @@ __C.PREPARE_DICT.REF.SUMMARIZE_WITHOUT_MATCH = False
 __C.PREPARE_DICT.REF.MIN_RT_RANGE = (
     0.0  # min RT_search_right - RT_search_left (same unit as RT_search_*); narrower windows are re-centered on RT_search_center; 0 = disabled
 )
+__C.PREPARE_DICT.REF.RT_ALIGN = ConfigurationNode()
+__C.PREPARE_DICT.REF.RT_ALIGN.ENABLED = False  # fit per-run RT offsets from MS/MS IDs, build RT_search_* in consensus time and add per-run {run}_RT_search_* windows used by SWA + image cropping
+__C.PREPARE_DICT.REF.RT_ALIGN.BIN_WIDTH = 0.25  # consensus-RT bin width (min) of the offset curve
+__C.PREPARE_DICT.REF.RT_ALIGN.MIN_RUNS = 3  # anchor peptides need MS/MS IDs in >= this many runs
+__C.PREPARE_DICT.REF.RT_ALIGN.SMOOTH_BINS = 3  # rolling-mean window (bins) over the offset curve
+__C.PREPARE_DICT.REF.RT_ALIGN.MIN_BIN_ANCHORS = 20  # bins with fewer anchors (per run) take the nearest supported bin's offset
 
 __C.PREPARE_DICT.SAGE = ConfigurationNode()
 __C.PREPARE_DICT.SAGE.RT_WINDOW = (
