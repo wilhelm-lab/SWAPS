@@ -14,6 +14,7 @@ from swaps.postprocessing.broad_alignment import (
     load_shift_table,
     run_pairwise_calibration_alignment,
     select_calibration_peptides,
+    shift_table_path,
 )
 
 _RT_RANGE = (100, 139)  # 40 frames
@@ -390,3 +391,44 @@ class TestCalibrateBroadAlignment:
         assert output_path.exists()
         reloaded = load_shift_table(str(output_path))
         pd.testing.assert_frame_equal(table.reset_index(drop=True), reloaded)
+
+
+class TestRtPadFrac:
+    """A 12-frame RT shift in a 40-frame window lies beyond the unpadded
+    template-match reach (+/-(0.5 - template_frac) * 40 = +/-8 frames)."""
+
+    def _samples(self, tmp_path, rt_pad_frac):
+        raw_files = ["R1", "R2"]
+        blob_centers = {1: {"R1": (20, 20), "R2": (20, 32)}}
+        for rf in raw_files:
+            _write_activation_parquet(
+                str(tmp_path / rf / "activation"), {1: _blob_image(blob_centers[1][rf])}
+            )
+        dict_ref = _build_dict_ref(raw_files, {1: 3.0}, blob_centers)
+        samples = run_pairwise_calibration_alignment(
+            np.array([1]),
+            raw_files,
+            str(tmp_path),
+            dict_ref,
+            max_workers=1,
+            rt_pad_frac=rt_pad_frac,
+        )
+        return samples[(samples.reference_run == "R1") & (samples.matched_run == "R2")].iloc[0]
+
+    def test_unpadded_calibration_cannot_reach_the_shift(self, tmp_path):
+        assert self._samples(tmp_path, 0.0)["shift_rt"] != -12
+
+    def test_padded_calibration_recovers_the_shift(self, tmp_path):
+        row = self._samples(tmp_path, 0.5)
+        assert row["shift_rt"] == -12
+        assert row["template_matching_score"] > 0.9
+
+
+class TestShiftTablePath:
+    def test_default_filename(self):
+        assert shift_table_path("/r", {}) == "/r/broad_alignment_shift_table.parquet"
+        assert shift_table_path("/r", None) == "/r/broad_alignment_shift_table.parquet"
+
+    def test_configured_filename(self):
+        kwargs = {"broad_alignment": {"table_filename": "t_n5000.parquet"}}
+        assert shift_table_path("/r", kwargs) == "/r/t_n5000.parquet"

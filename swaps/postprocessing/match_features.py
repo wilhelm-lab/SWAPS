@@ -63,6 +63,9 @@ class ConsensusAlignmentState:
     # _build_consensus_peptide_swap_decoy) can apply the same filter to their
     # own candidate image before correlating against it. 1.0 = unfiltered.
     top_intensity_frac: float = 1.0
+    # MATCH_FEATURES_KWARGS.template_match_rt_pad_frac the search ran with --
+    # recorded so decoy builders reuse the same RT reach as the target.
+    rt_pad_frac: float = 0.0
     # "template_match" (match_template on `template`, the docstring's default
     # path) or "phase_correlation" (skimage phase_cross_correlation on the full
     # reference/candidate image pair -- see _find_shift_via_phase_correlation).
@@ -556,11 +559,10 @@ def _init_match_features_worker(
         else dict_ref.drop_duplicates("mz_rank").set_index("mz_rank")
     )
     if bool((processing_kwargs or {}).get("broad_alignment", {}).get("enabled", False)):
-        from .broad_alignment import build_shift_lookup, load_shift_table
+        from .broad_alignment import build_shift_lookup, load_shift_table, shift_table_path
 
-        _table_path = os.path.join(result_dir, "broad_alignment_shift_table.parquet")
         _WORKER_CONTEXT["broad_alignment_lookup"] = build_shift_lookup(
-            load_shift_table(_table_path)
+            load_shift_table(shift_table_path(result_dir, processing_kwargs))
         )
 
 
@@ -834,6 +836,11 @@ def match_features_batch(
     _top_intensity_frac = float(
         (processing_kwargs or {}).get("template_match_top_intensity_frac", 1.0)
     )
+    _rt_pad_frac = float((processing_kwargs or {}).get("template_match_rt_pad_frac", 0.0))
+    if _rt_pad_frac < 0:
+        raise ValueError(
+            f"MATCH_FEATURES_KWARGS.template_match_rt_pad_frac must be >= 0, got {_rt_pad_frac}."
+        )
     _jump_dist_thres = _parse_jump_dist_thres(
         (processing_kwargs or {}).get("jump_dist_thres")
     )
@@ -874,10 +881,11 @@ def match_features_batch(
         if _cached_lookup is not None:
             _shift_lookup = _cached_lookup
         else:
-            from .broad_alignment import build_shift_lookup, load_shift_table
+            from .broad_alignment import build_shift_lookup, load_shift_table, shift_table_path
 
-            _table_path = os.path.join(result_dir, "broad_alignment_shift_table.parquet")
-            _shift_lookup = build_shift_lookup(load_shift_table(_table_path))
+            _shift_lookup = build_shift_lookup(
+                load_shift_table(shift_table_path(result_dir, processing_kwargs))
+            )
 
     # coSWA groups are stored on disk as a single row-set keyed by their
     # confounder_group_id (never duplicated to every member's mz_rank -- see
@@ -1088,6 +1096,7 @@ def match_features_batch(
             forced_shifts=_group_forced_shifts,
             broad_alignment_max_deviation=_broad_alignment_max_deviation,
             top_intensity_frac=_top_intensity_frac,
+            rt_pad_frac=_rt_pad_frac,
             alignment_method=_alignment_method,
             phase_correlation_kwargs=_phase_correlation_kwargs,
         )
@@ -1241,6 +1250,7 @@ def match_features_batch(
             broad_alignment_max_deviation=_broad_alignment_max_deviation,
             multi_scale_template_fracs=_multi_scale_fracs,
             top_intensity_frac=_top_intensity_frac,
+            rt_pad_frac=_rt_pad_frac,
             alignment_method=_alignment_method,
             phase_correlation_kwargs=_phase_correlation_kwargs,
         )
@@ -1438,6 +1448,7 @@ def match_features_batch(
                         align_in_log_space=_align_in_log_space,
                         use_shift_crop_pad=_use_shift_crop_pad,
                         top_intensity_frac=_top_intensity_frac,
+                        rt_pad_frac=_rt_pad_frac,
                         alignment_method=_alignment_method,
                         phase_correlation_kwargs=_phase_correlation_kwargs,
                     )
@@ -1572,6 +1583,7 @@ def match_features_batch(
                         align_in_log_space=_align_in_log_space,
                         use_shift_crop_pad=_use_shift_crop_pad,
                         top_intensity_frac=_top_intensity_frac,
+                        rt_pad_frac=_rt_pad_frac,
                         alignment_method=_alignment_method,
                         phase_correlation_kwargs=_phase_correlation_kwargs,
                     )
@@ -1669,6 +1681,7 @@ def match_features_batch(
                         align_in_log_space=_align_in_log_space,
                         use_shift_crop_pad=_use_shift_crop_pad,
                         top_intensity_frac=_top_intensity_frac,
+                        rt_pad_frac=_rt_pad_frac,
                         alignment_method=_alignment_method,
                         phase_correlation_kwargs=_phase_correlation_kwargs,
                     )
@@ -2570,12 +2583,21 @@ def _shift_and_fit(
     return out
 
 
+def _rt_search_pad_rows(
+    template_bounds: tuple[int, int, int, int], rt_pad_frac: float
+) -> int:
+    """Rows of zero padding added above and below the search image (see
+    MATCH_FEATURES_KWARGS.template_match_rt_pad_frac)."""
+    return int(round(rt_pad_frac * (template_bounds[2] - template_bounds[0])))
+
+
 def _find_shift_via_template_match(
     search_image: np.ndarray,
     template: np.ndarray,
     template_bounds: tuple[int, int, int, int],
     search_center: tuple[int, int] | None = None,
     max_deviation: int | None = None,
+    rt_pad_frac: float = 0.0,
 ) -> tuple[tuple[int, int], float, np.ndarray, tuple[int, int]]:
     """Locate `template` in `search_image`; return the integer shift that
     aligns the match to `template_bounds` (the convention scipy.ndimage.shift
@@ -2588,8 +2610,17 @@ def _find_shift_via_template_match(
     argmax -- used by broad_alignment to bound per-candidate discovery to a
     small neighborhood around a precalibrated shift (max_deviation=0 collapses
     the window to that exact position, i.e. "rescore at the forced shift").
+    A `search_center` outside the reachable range is clipped to its edge.
+
+    `rt_pad_frac` > 0 zero-pads `search_image` along RT (see
+    _rt_search_pad_rows) to extend that reachable range. The returned score
+    map and top-left are in the padded frame; the shift is not.
     """
+    _pad = _rt_search_pad_rows(template_bounds, rt_pad_frac)
+    if _pad:
+        search_image = np.pad(search_image, ((_pad, _pad), (0, 0)), mode="constant")
     template_rt_start, template_im_start, _, _ = template_bounds
+    template_rt_start += _pad  # template position in the padded frame
     match_score = match_template(search_image, template)
     if search_center is not None and max_deviation is not None:
         center_rt = int(
@@ -2622,16 +2653,20 @@ def _find_shift_via_template_match(
 
 
 def _global_best_from_score_map(
-    match_score: np.ndarray, template_bounds: tuple[int, int, int, int]
+    match_score: np.ndarray,
+    template_bounds: tuple[int, int, int, int],
+    rt_pad_frac: float = 0.0,
 ) -> tuple[tuple[int, int], float]:
     """Unconstrained best shift/score from an already-computed match_template
     surface -- reuses the full correlation map broad_alignment's constrained
     search already produced (see _find_shift_via_template_match), so this is
     just an extra argmax on data already in memory, not a second match_template
     call. Used to compare a max_deviation=0 forced rescore against what a free
-    search over the same surface would have found.
+    search over the same surface would have found. `rt_pad_frac` must match
+    the one the map was computed with.
     """
     template_rt_start, template_im_start, _, _ = template_bounds
+    template_rt_start += _rt_search_pad_rows(template_bounds, rt_pad_frac)
     rt_topleft, im_topleft = np.unravel_index(np.argmax(match_score), match_score.shape)
     shift = (int(template_rt_start - rt_topleft), int(template_im_start - im_topleft))
     return shift, float(match_score[rt_topleft, im_topleft])
@@ -2729,6 +2764,7 @@ def _find_shift_native_image(
     template_bounds: tuple[int, int, int, int],
     search_center: tuple[int, int] | None = None,
     max_deviation: int | None = None,
+    rt_pad_frac: float = 0.0,
 ) -> tuple[tuple[int, int], float, np.ndarray, tuple[int, int]]:
     """_find_shift_via_template_match, but tolerant of `image` being smaller
     than `template` in a dimension -- possible in shift_crop_pad mode since
@@ -2765,6 +2801,7 @@ def _find_shift_native_image(
         template_bounds,
         search_center=padded_search_center,
         max_deviation=max_deviation,
+        rt_pad_frac=rt_pad_frac,
     )
     shift = (shift[0] + pad_before[0], shift[1] + pad_before[1])
     return shift, max_score, match_score, match_topleft
@@ -2840,6 +2877,7 @@ def _align_resized_image_to_template(
     search_center: tuple[int, int] | None = None,
     max_deviation: int | None = None,
     search_image: np.ndarray | None = None,
+    rt_pad_frac: float = 0.0,
 ) -> tuple[
     np.ndarray,
     tuple[int, int, int, int],
@@ -2862,6 +2900,7 @@ def _align_resized_image_to_template(
         template_bounds,
         search_center=search_center,
         max_deviation=max_deviation,
+        rt_pad_frac=rt_pad_frac,
     )
     aligned_image = nd_shift(resized_image, shift=shift, mode="constant", cval=0.0)
     aligned_anchor = (
@@ -2896,6 +2935,7 @@ def align_images_to_reference(
     top_intensity_frac: float = 1.0,
     alignment_method: str = "template_match",
     phase_correlation_kwargs: dict | None = None,
+    rt_pad_frac: float = 0.0,
 ) -> ConsensusAlignmentState:
     """Resize and align images to a reference template for consensus scoring.
 
@@ -2977,6 +3017,9 @@ def align_images_to_reference(
     `resized_images`/`aligned_images` are unaffected, only the returned
     `template` (recorded on the returned state as `top_intensity_frac`, same
     pattern as `align_in_log_space`, for decoy builders to reuse).
+
+    `rt_pad_frac` -- see MATCH_FEATURES_KWARGS.template_match_rt_pad_frac and
+    _find_shift_via_template_match; recorded on the returned state.
     """
 
     if not images:
@@ -3194,6 +3237,7 @@ def align_images_to_reference(
                     template_bounds,
                     search_center=_search_center,
                     max_deviation=_max_deviation,
+                    rt_pad_frac=rt_pad_frac,
                 )
             )
             aligned_image = _shift_and_fit(images[i], resolved_target_shape, shift)
@@ -3226,6 +3270,7 @@ def align_images_to_reference(
                 search_center=_search_center,
                 max_deviation=_max_deviation,
                 search_image=_search_image,
+                rt_pad_frac=rt_pad_frac,
             )
         aligned_images.append(aligned_image)
         matched_boxes.append(matched_box)
@@ -3234,7 +3279,7 @@ def align_images_to_reference(
         max_scores.append(max_score)
         if _search_center is not None and _max_deviation == 0:
             free_shift, free_max_score = _global_best_from_score_map(
-                match_score_map, template_bounds
+                match_score_map, template_bounds, rt_pad_frac
             )
         else:
             free_shift, free_max_score = None, None
@@ -3266,6 +3311,7 @@ def align_images_to_reference(
         use_shift_crop_pad=use_shift_crop_pad,
         align_in_log_space=align_in_log_space,
         top_intensity_frac=top_intensity_frac,
+        rt_pad_frac=rt_pad_frac,
         alignment_method=alignment_method,
         reference_search_image=search_reference_full,
         phase_correlation_kwargs=_phase_correlation_kwargs,
@@ -4153,6 +4199,7 @@ def build_consensus_feature_bundle(
     top_intensity_frac: float = 1.0,
     alignment_method: str = "template_match",
     phase_correlation_kwargs: dict | None = None,
+    rt_pad_frac: float = 0.0,
 ) -> ConsensusFeatureBundle:
     """Build alignment, segmentation, and feature tables for consensus scoring.
 
@@ -4223,6 +4270,7 @@ def build_consensus_feature_bundle(
             top_intensity_frac=top_intensity_frac,
             alignment_method=alignment_method,
             phase_correlation_kwargs=phase_correlation_kwargs,
+            rt_pad_frac=rt_pad_frac,
         )
         # Extra-scale alignments (see MATCH_FEATURES_KWARGS.broad_alignment.
         # multi_scale_template_fracs): only the shift-search substep is
@@ -4245,6 +4293,7 @@ def build_consensus_feature_bundle(
                 top_intensity_frac=top_intensity_frac,
                 alignment_method=alignment_method,
                 phase_correlation_kwargs=phase_correlation_kwargs,
+                rt_pad_frac=rt_pad_frac,
             )
         segmentation_state = segment_consensus_from_aligned(
             alignment_state,
@@ -5039,6 +5088,7 @@ def _peptide_swap_decoy_multi_scale_columns(
                 _state.template_bounds,
                 search_center=_forced_shift,
                 max_deviation=_max_deviation,
+                rt_pad_frac=_state.rt_pad_frac,
             )
         else:
             _decoy_resized = _resize_image_to_shape(decoy_denoised, _target_shape)
@@ -5056,11 +5106,12 @@ def _peptide_swap_decoy_multi_scale_columns(
                     search_center=_forced_shift,
                     max_deviation=_max_deviation,
                     search_image=_search_image,
+                    rt_pad_frac=_state.rt_pad_frac,
                 )
             )
         if _forced_shift is not None and _max_deviation == 0:
             _free_shift, _free_score = _global_best_from_score_map(
-                _match_score_map, _state.template_bounds
+                _match_score_map, _state.template_bounds, _state.rt_pad_frac
             )
         else:
             _free_shift, _free_score = None, None
@@ -5178,6 +5229,7 @@ def _build_consensus_peptide_swap_decoy(
                 bundle.alignment.template_bounds,
                 search_center=forced_shift,
                 max_deviation=_max_deviation,
+                rt_pad_frac=bundle.alignment.rt_pad_frac,
             )
         )
         decoy_denoised_aligned = _shift_and_fit(decoy_denoised, target_shape, shift)
@@ -5207,6 +5259,7 @@ def _build_consensus_peptide_swap_decoy(
             search_center=forced_shift,
             max_deviation=_max_deviation,
             search_image=_search_image,
+            rt_pad_frac=bundle.alignment.rt_pad_frac,
         )
         decoy_raw_resized = _resize_image_to_shape(decoy_raw_image, target_shape)
         from scipy.ndimage import shift as nd_shift
@@ -5217,7 +5270,9 @@ def _build_consensus_peptide_swap_decoy(
 
     if forced_shift is not None and _max_deviation == 0:
         free_shift, free_max_score = _global_best_from_score_map(
-            match_score_map, bundle.alignment.template_bounds
+            match_score_map,
+            bundle.alignment.template_bounds,
+            bundle.alignment.rt_pad_frac,
         )
     else:
         free_shift, free_max_score = None, None

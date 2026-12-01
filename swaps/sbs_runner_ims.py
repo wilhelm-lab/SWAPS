@@ -58,7 +58,7 @@ from postprocessing.rescore import (
 from postprocessing.match_features import (
     match_features_batches_parallel,
 )
-from postprocessing.broad_alignment import calibrate_broad_alignment
+from postprocessing.broad_alignment import calibrate_broad_alignment, shift_table_path
 from utils.plot import (
     calc_quant_corr,
     plot_match_type_from_combined,
@@ -473,9 +473,7 @@ def opt_scan_by_scan(config_path: str):
                 logging.info("Done: %s", d)
 
     if cfg.MATCH_FEATURES_KWARGS.broad_alignment.enabled:
-        broad_alignment_table_path = os.path.join(
-            cfg.RESULT_PATH, "broad_alignment_shift_table.parquet"
-        )
+        broad_alignment_table_path = shift_table_path(cfg.RESULT_PATH, processing_kwargs)
         if os.path.exists(broad_alignment_table_path):
             logging.info(
                 "broad_alignment shift table already exists, skipping calibration: %s",
@@ -490,6 +488,8 @@ def opt_scan_by_scan(config_path: str):
                     cfg.RESULT_PATH, "dict_ref_with_activation.pkl"
                 ),
                 output_path=broad_alignment_table_path,
+                n_peptides=int(cfg.MATCH_FEATURES_KWARGS.broad_alignment.calibration_n_peptides),
+                rt_pad_frac=float(cfg.MATCH_FEATURES_KWARGS.template_match_rt_pad_frac),
             )
 
     (

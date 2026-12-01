@@ -124,7 +124,9 @@ def _init_calibration_worker(
     rt_column: str,
     im_column: str = "IM_search_center",
     require_msms_both_runs: bool = False,
+    rt_pad_frac: float = 0.0,
 ) -> None:
+    _CALIBRATION_WORKER_CONTEXT["rt_pad_frac"] = rt_pad_frac
     _CALIBRATION_WORKER_CONTEXT["dict_ref_by_mz"] = dict_ref_by_mz
     _CALIBRATION_WORKER_CONTEXT["raw_file_list"] = raw_file_list
     _CALIBRATION_WORKER_CONTEXT["result_dir"] = result_dir
@@ -143,6 +145,7 @@ def _calibration_batch_worker(mz_chunk: np.ndarray) -> list[dict]:
         ctx["rt_column"],
         ctx["im_column"],
         require_msms_both_runs=ctx.get("require_msms_both_runs", False),
+        rt_pad_frac=ctx.get("rt_pad_frac", 0.0),
     )
 
 
@@ -183,6 +186,7 @@ def _pairwise_align_chunk(
     rt_column: str,
     im_column: str = "IM_search_center",
     require_msms_both_runs: bool = False,
+    rt_pad_frac: float = 0.0,
 ) -> list[dict]:
     """One direct one-hop template match per (peptide, reference run, matched run).
 
@@ -221,7 +225,9 @@ def _pairwise_align_chunk(
                     continue
                 match_image = images_by_run[match_run][int(mz)]
                 alignment = align_images_to_reference(
-                    images=[ref_image, match_image], reference_idx=0
+                    images=[ref_image, match_image],
+                    reference_idx=0,
+                    rt_pad_frac=rt_pad_frac,
                 )
                 rows.append(
                     {
@@ -248,6 +254,7 @@ def run_pairwise_calibration_alignment(
     chunk_size: int = 25,
     max_workers: int | None = None,
     require_msms_both_runs: bool = False,
+    rt_pad_frac: float = 0.0,
 ) -> pd.DataFrame:
     """Direct one-hop pairwise shift samples for every (A, B) raw-file pair.
 
@@ -258,7 +265,9 @@ def run_pairwise_calibration_alignment(
     having im_position on every sample lets downstream analysis/diagnostics
     look at either axis without a second pass.
 
-    `require_msms_both_runs` -- see _pairwise_align_chunk.
+    `require_msms_both_runs` -- see _pairwise_align_chunk. `rt_pad_frac` --
+    see MATCH_FEATURES_KWARGS.template_match_rt_pad_frac; should match the
+    value match_features will search with.
     """
     dict_ref_by_mz = (
         dict_ref.set_index("mz_rank")
@@ -281,6 +290,7 @@ def run_pairwise_calibration_alignment(
             rt_column,
             im_column,
             require_msms_both_runs,
+            rt_pad_frac,
         ),
     ) as executor:
         for chunk_rows in executor.map(_calibration_batch_worker, chunks):
@@ -445,6 +455,17 @@ def load_shift_table(path: str) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
+DEFAULT_TABLE_FILENAME = "broad_alignment_shift_table.parquet"
+
+
+def shift_table_path(result_dir: str, processing_kwargs: dict | None) -> str:
+    """RESULT_PATH/<MATCH_FEATURES_KWARGS.broad_alignment.table_filename>."""
+    filename = (processing_kwargs or {}).get("broad_alignment", {}).get(
+        "table_filename", DEFAULT_TABLE_FILENAME
+    )
+    return os.path.join(result_dir, filename)
+
+
 def _load_dict_ref(dict_ref_path: str) -> pd.DataFrame:
     if dict_ref_path.endswith((".pkl", ".pickle")):
         return pd.read_pickle(dict_ref_path)
@@ -464,6 +485,7 @@ def calibrate_broad_alignment(
     max_neighbor_search_bins: int = 5,
     max_workers: int | None = None,
     require_msms_both_runs: bool = False,
+    rt_pad_frac: float = 0.0,
 ) -> pd.DataFrame:
     """Build and persist the broad-alignment shift table for one dataset.
 
@@ -492,6 +514,7 @@ def calibrate_broad_alignment(
         rt_column=rt_column,
         max_workers=max_workers,
         require_msms_both_runs=require_msms_both_runs,
+        rt_pad_frac=rt_pad_frac,
     )
     table = build_shift_table(
         samples,
@@ -500,9 +523,7 @@ def calibrate_broad_alignment(
         min_samples_per_bin=min_samples_per_bin,
         max_neighbor_search_bins=max_neighbor_search_bins,
     )
-    resolved_output_path = output_path or os.path.join(
-        result_dir, "broad_alignment_shift_table.parquet"
-    )
+    resolved_output_path = output_path or os.path.join(result_dir, DEFAULT_TABLE_FILENAME)
     table.to_parquet(resolved_output_path, index=False)
     Logger.info("broad_alignment shift table written to %s", resolved_output_path)
     return table
@@ -520,6 +541,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--bin-width-minutes", type=float, default=0.4)
     parser.add_argument("--min-samples-per-bin", type=int, default=10)
     parser.add_argument("--max-neighbor-search-bins", type=int, default=5)
+    parser.add_argument(
+        "--rt-pad-frac",
+        type=float,
+        default=0.0,
+        help="MATCH_FEATURES_KWARGS.template_match_rt_pad_frac to search with.",
+    )
     parser.add_argument(
         "--require-msms-both-runs",
         action="store_true",
@@ -544,4 +571,5 @@ if __name__ == "__main__":
         min_samples_per_bin=_args.min_samples_per_bin,
         max_neighbor_search_bins=_args.max_neighbor_search_bins,
         require_msms_both_runs=_args.require_msms_both_runs,
+        rt_pad_frac=_args.rt_pad_frac,
     )

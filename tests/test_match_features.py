@@ -20,6 +20,7 @@ from swaps.postprocessing.match_features import (
     _confounder_pool,
     _estimate_peptide_pixel_weights,
     _find_shift_via_template_match,
+    _global_best_from_score_map,
     _mark_overlapping_group_members,
     _pack_confounder_groups_into_batches,
     _place_mask_in_canvas,
@@ -542,6 +543,84 @@ class TestFindShiftViaTemplateMatchConstrained:
         )
         assert np.isfinite(score)
         assert shift[0] <= 3 and shift[1] <= 3
+
+
+class TestTemplateMatchRtPad:
+    """60-row window, template_frac=0.3 -> 36-row template, unpadded reach
+    +/-12 rows; the true shift here is 20 rows."""
+
+    _ROWS, _COLS, _ANCHOR, _TRUE = 60, 20, (30, 10), 20
+
+    def _images(self):
+        rng = np.random.default_rng(0)
+        ref = _bump(rng.random((self._ROWS, self._COLS)) * 0.01, self._ANCHOR, sigma=2.5)
+        moved = _bump(
+            rng.random((self._ROWS, self._COLS)) * 0.01,
+            (self._ANCHOR[0] + self._TRUE, self._ANCHOR[1]),
+            sigma=2.5,
+        )
+        _, _, bounds, template = _build_reference_template(ref, self._ANCHOR, 0.3)
+        return moved, template, bounds
+
+    def test_unpadded_free_search_cannot_reach(self):
+        moved, template, bounds = self._images()
+        shift, _, _, _ = _find_shift_via_template_match(moved, template, bounds)
+        assert shift[0] != -self._TRUE
+
+    def test_padded_free_search_recovers_shift(self):
+        moved, template, bounds = self._images()
+        shift, score, _, _ = _find_shift_via_template_match(
+            moved, template, bounds, rt_pad_frac=0.5
+        )
+        assert shift == (-self._TRUE, 0)
+        assert score > 0.9
+
+    def test_unpadded_forced_shift_is_clipped_to_edge(self):
+        moved, template, bounds = self._images()
+        shift, _, _, _ = _find_shift_via_template_match(
+            moved, template, bounds, search_center=(-self._TRUE, 0), max_deviation=0
+        )
+        assert abs(shift[0]) < self._TRUE
+
+    def test_padded_forced_shift_is_honoured(self):
+        moved, template, bounds = self._images()
+        shift, score, _, _ = _find_shift_via_template_match(
+            moved,
+            template,
+            bounds,
+            search_center=(-self._TRUE, 0),
+            max_deviation=0,
+            rt_pad_frac=0.5,
+        )
+        assert shift == (-self._TRUE, 0)
+        assert score > 0.9
+
+    def test_zero_pad_is_identical_to_default(self):
+        moved, template, bounds = self._images()
+        a = _find_shift_via_template_match(moved, template, bounds, (5, 0), 3)
+        b = _find_shift_via_template_match(moved, template, bounds, (5, 0), 3, rt_pad_frac=0.0)
+        assert a[0] == b[0] and a[1] == b[1] and a[3] == b[3]
+        np.testing.assert_array_equal(a[2], b[2])
+
+    def test_free_shift_from_padded_score_map_matches_free_search(self):
+        moved, template, bounds = self._images()
+        free_shift, free_score, _, _ = _find_shift_via_template_match(
+            moved, template, bounds, rt_pad_frac=0.5
+        )
+        _, _, score_map, _ = _find_shift_via_template_match(
+            moved, template, bounds, search_center=(0, 0), max_deviation=0, rt_pad_frac=0.5
+        )
+        assert _global_best_from_score_map(score_map, bounds, 0.5) == (free_shift, free_score)
+
+    def test_align_images_to_reference_threads_pad_and_records_it(self):
+        rng = np.random.default_rng(1)
+        ref = _bump(rng.random((self._ROWS, self._COLS)) * 0.01, self._ANCHOR, sigma=2.5)
+        moved, _, _ = self._images()
+        state = align_images_to_reference(
+            [ref, moved], reference_idx=0, anchors=[self._ANCHOR, None], rt_pad_frac=0.5
+        )
+        assert state.rt_pad_frac == 0.5
+        assert state.shifts[1] == (-self._TRUE, 0)
 
 
 # ---------------------------------------------------------------------------
