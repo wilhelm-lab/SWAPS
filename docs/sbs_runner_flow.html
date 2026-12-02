@@ -290,6 +290,9 @@ flowchart TD
     RTAL{"PREPARE_DICT.REF.RT_ALIGN.ENABLED?"}
     RTALY["fit per-run RT offsets from MS/MS IDs<br/>RT_search_* built in consensus time<br/>+ per-run RT_search_* window columns<br/>write rt_run_offsets.parquet"]
     RTALN["one shared RT_search_* window<br/>for all runs"]
+    IMAL{"PREPARE_DICT.REF.IM_ALIGN.ENABLED?"}
+    IMALY["fit per-run 1/K0 offsets from MS/MS IDs<br/>(binned on consensus 1/K0)<br/>IM_search_* built in consensus IM<br/>+ per-run IM_search_* window columns<br/>write im_run_offsets.parquet"]
+    IMALN["one shared IM_search_* window<br/>for all runs"]
     BUILD["construct_dict_from_search_pivoted<br/>write dict_ref.pkl"]
   end
 
@@ -300,7 +303,7 @@ flowchart TD
     USEIMS{"USE_IMS?"}
     NOTIMPL["NotImplementedError<br/>mzML path unimplemented"]
     LOADD["load .d via AlphaTims<br/>export ms1scans + mobility values"]
-    ADDIDX["add per-run RT/IM index columns<br/>(from the run's own RT window if RT_ALIGN)"]
+    ADDIDX["add per-run RT/IM index columns<br/>(from the run's own RT/IM windows<br/>if RT_ALIGN / IM_ALIGN)"]
     COSWACOL{"GroupIM_search_left present?<br/>coSWA columns built upstream"}
     COSWAIDX["also index group-window RT/IM<br/>for confounder members"]
     SOLVE["process_frames_parallel<br/>sparse-code every MS1 frame<br/>batched over OPTIMIZATION.N_BATCH<br/>candidates filtered by the run's RT window"]
@@ -314,6 +317,8 @@ flowchart TD
   subgraph SG4["Stage 3 · Feature-Feature Match &amp; Quant"]
     FFMPRE["build mz-sorted activation parquet<br/>per run (idempotent)"]
     BA{"broad_alignment.enabled?"}
+    BASRC{"broad_alignment.shift_source?"}
+    BAZERO["forced (0, 0) shift, no table<br/>crops pre-registered by RT_ALIGN + IM_ALIGN<br/>(warns per axis if runs lack per-run windows)"]
     BATBL{"RESULT_PATH/broad_alignment.table_filename<br/>exists?"}
     BASKIP["reuse cached shift table"]
     BACALC["calibrate_broad_alignment<br/>RT-binned majority-vote shift per run<br/>(calibration_n_peptides peptides +<br/>template match at template_match_rt_pad_frac)"]
@@ -339,7 +344,7 @@ flowchart TD
     ALIGNY["feature set: rt/im shift +<br/>template_matching_score + base"]
     ALIGNN["feature set: base features only"]
     DELTAGATE{"broad_alignment.enabled AND<br/>max_deviation == 0?"}
-    DELTAY["+ delta_shift_rt/im,<br/>delta_template_matching_score<br/>+ per multi_scale_template_fracs value:<br/>same 6 cols suffixed _frac_&lt;x&gt;"]
+    DELTAY["+ delta_shift_rt/im,<br/>delta_template_matching_score<br/>+ per multi_scale_template_fracs value:<br/>same 6 cols suffixed _frac_&lt;x&gt;<br/>shift_source=zero: rt/im shift cols<br/>(+ _abs_scaled, _frac_&lt;x&gt;) dropped as constant"]
     DELTAN["no delta features"]
     TRAINDATA{"FDR.METHOD entry:<br/>TRAINING_DATA?"}
     ALLSEMI["brew_with_percolator<br/>trains + scores the full population directly<br/>POST_PROCESSING: tdc / mix-max"]
@@ -392,8 +397,12 @@ flowchart TD
   EXCLN --> RTAL
   RTAL -->|yes| RTALY
   RTAL -->|no| RTALN
-  RTALY --> BUILD
-  RTALN --> BUILD
+  RTALY --> IMAL
+  RTALN --> IMAL
+  IMAL -->|yes| IMALY
+  IMAL -->|no| IMALN
+  IMALY --> BUILD
+  IMALN --> BUILD
   BUILD --> DICTREADY
   DICTREADY --> SWAGATE
   SWAGATE -->|false| SWAOFF
@@ -416,7 +425,10 @@ flowchart TD
   NEXTD -->|no| FFMPRE
   SWAOFF --> FFMPRE
   FFMPRE --> BA
-  BA -->|yes| BATBL
+  BA -->|yes| BASRC
+  BASRC -->|zero| BAZERO
+  BASRC -->|table| BATBL
+  BAZERO --> MATCH
   BATBL -->|yes| BASKIP
   BATBL -->|no| BACALC
   BASKIP --> MATCH
@@ -476,11 +488,11 @@ flowchart TD
   classDef terminal fill:#1f7a8c,stroke:#0d3d46,stroke-width:1.5px,color:#ffffff;
 
   class Start,DONE terminal
-  class D0,TS,NCPU,ENGINE,OK,EXCL,RTAL,SWAGATE,USEIMS,MERGEC,BA,DECOYGATE,INTTHRES,OSM,FDREN,ALIGNFEAT,DELTAGATE,TRAINDATA,MSMSGATE cfgGate
+  class D0,TS,NCPU,ENGINE,OK,EXCL,RTAL,IMAL,SWAGATE,USEIMS,MERGEC,BA,BASRC,DECOYGATE,INTTHRES,OSM,FDREN,ALIGNFEAT,DELTAGATE,TRAINDATA,MSMSGATE cfgGate
   class DICTCHK,COSWACOL,NEXTD,BATBL,COSWAEXCL,IONQ stateGate
   class NOTIMPL warn
   class BUILD,ACTOUT,QUANTDIR,DICTREADY artifact
-  class LOADCFG,TSY,TSN,NCPUY,NCPUN,EVMQ,EVSAGE,EVFP,OKY,OKN,EXCLY,EXCLN,RTALY,RTALN,FDRRESUME,PERFILE,LOADD,ADDIDX,COSWAIDX,SOLVE,MERGECY,MERGECN,FFMPRE,BASKIP,BACALC,MATCH,DECOYY,DECOYN,FDRSTAGE,INTY,INTN,OSMY,OSMN,NOFDR,ALIGNY,ALIGNN,DELTAY,DELTAN,ALLSEMI,MSMSSEMI,MSMSSUP,QVAL,PIVOT,LFQ,COSWAEXCLY,RESULTAN,IONQY,IONQN step
+  class LOADCFG,TSY,TSN,NCPUY,NCPUN,EVMQ,EVSAGE,EVFP,OKY,OKN,EXCLY,EXCLN,RTALY,RTALN,IMALY,IMALN,FDRRESUME,PERFILE,LOADD,ADDIDX,COSWAIDX,SOLVE,MERGECY,MERGECN,FFMPRE,BASKIP,BACALC,BAZERO,MATCH,DECOYY,DECOYN,FDRSTAGE,INTY,INTN,OSMY,OSMN,NOFDR,ALIGNY,ALIGNN,DELTAY,DELTAN,ALLSEMI,MSMSSEMI,MSMSSUP,QVAL,PIVOT,LFQ,COSWAEXCLY,RESULTAN,IONQY,IONQN step
 </pre>
     </div>
     <p class="diagram-caption">Scroll horizontally / pinch-zoom on the panel above — the graph is wide by design, it mirrors six sequential stages left to bottom.</p>
@@ -520,6 +532,8 @@ flowchart TD
         <tr><td class="key">PREPARE_DICT.REF.MIN_RT_RANGE</td><td class="default">0.0 (disabled)</td><td class="effect">Minimum <code>RT_search_right - RT_search_left</code> (same unit as <code>RT_search_*</code>). Narrower windows from <code>get_rt_im_range</code> are re-set to <code>RT_search_center &plusmn; MIN_RT_RANGE/2</code> before confounder-group unions are built.</td></tr>
         <tr><td class="key">PREPARE_DICT.REF.RT_ALIGN.ENABLED</td><td class="default">False</td><td class="effect">Fits each run's RT offset from a consensus time axis (MS/MS PSMs of peptides in &ge; <code>MIN_RUNS</code> runs; per-bin median residual, mean 0 across runs) and writes it to <code>rt_run_offsets.parquet</code>. <code>get_rt_im_range</code> then runs on offset-corrected RTs, so <code>RT_search_*</code> is in consensus time and no longer widened by run drift. Each run also gets <code>{run}_RT_search_left/center/right</code> (and <code>{run}_GroupRT_search_*</code> under coSWA) = consensus window + that run's offset. Stage 2 uses them for the SWA candidate filter and for <code>MS1_frame_idx_*_ref_{run}</code>, so Stage 3 crops each run's image from its own window. Broad-alignment calibration/lookup keep using consensus <code>RT_search_center</code>.</td></tr>
         <tr><td class="key">PREPARE_DICT.REF.RT_ALIGN.BIN_WIDTH / MIN_RUNS / SMOOTH_BINS / MIN_BIN_ANCHORS</td><td class="default">0.25 / 3 / 3 / 20</td><td class="effect">Offset curve: consensus-RT bin width (min); runs a peptide needs MS/MS IDs in to be an anchor; rolling-mean window in bins; per-run anchors a bin needs, else it takes the nearest supported bin's offset (flat at gradient edges).</td></tr>
+        <tr><td class="key">PREPARE_DICT.REF.IM_ALIGN.ENABLED</td><td class="default">False</td><td class="effect">IM analogue of <code>RT_ALIGN</code> (same fit, <code>swaps.prepare_dict.run_alignment</code>) on MS/MS <code>1/K0</code>. The offset curve is binned on consensus 1/K0, not RT, because mobility-calibration drift scales with 1/K0 (jigsaw <code>var_a/a000</code>: PSM-derived offsets reproduce the broad-alignment table's per-pair IM shifts at r = &minus;0.96). Written to <code>im_run_offsets.parquet</code>. <code>IM_search_*</code> is then in consensus IM, and each run gets <code>{run}_IM_search_*</code> (and <code>{run}_GroupIM_search_*</code>), which Stage 2 turns into <code>mobility_values_index_*_ref_{run}</code>, so Stage 3 crops each run's image from its own IM window. SWA's candidate filter is RT-only, so the SWA solve itself is unaffected.</td></tr>
+        <tr><td class="key">PREPARE_DICT.REF.IM_ALIGN.BIN_WIDTH / MIN_RUNS / SMOOTH_BINS / MIN_BIN_ANCHORS</td><td class="default">0.02 / 3 / 3 / 20</td><td class="effect">Offset curve: consensus-1/K0 bin width; runs a peptide needs MS/MS IDs in to be an anchor; rolling-mean window in bins; per-run anchors a bin needs, else it takes the nearest supported bin's offset.</td></tr>
       </tbody>
     </table>
   </div>
@@ -551,6 +565,7 @@ flowchart TD
         <tr><td class="key">MATCH_FEATURES_KWARGS.template_match_top_intensity_frac</td><td class="default">1.0</td><td class="effect">Restricts the template-matching correlation search to only the top <i>n</i> pixels by intensity in each search image/template, where <i>n</i> = this fraction &times; the reference image's pixel count -- a fixed pixel budget derived once from the reference's own size and applied uniformly to the template and every run's search image (regardless of each image's own size), zeroing everything else. E.g. 0.05 on a 200&times;50-pixel reference keeps only the strongest 500 pixels per search image. Search-space-only, same scope as <code>align_in_log_space</code>: applied after that transform (rank order is preserved, so the same pixels are kept regardless), and the returned aligned/consensus images stay unfiltered. Recorded on the alignment state so peptide-swap decoys (main and every <code>multi_scale_template_fracs</code> scale) and <code>visualize_dir</code> diagnostic plots apply/show the same filter. Must be in (0, 1]; 1.0 (default) = no filtering. Under <code>alignment_method="phase_correlation"</code> this also gates the windowed registration-error crop: a <code>reference_mask</code> (top-n-by-intensity pixels within just that crop, n resolved from the crop's own size) is derived from the reference and applied to both crops before recomputing the error, so background pixels inside the anchor-centred window don't count toward it either.</td></tr>
         <tr><td class="key">MATCH_FEATURES_KWARGS.template_match_rt_pad_frac</td><td class="default">0.0</td><td class="effect">Zero-pads each search image along RT by this fraction of the template's RT height on both sides before <code>match_template</code>. Without padding the reachable RT shift is only &plusmn;(0.5 &minus; <code>template_frac</code>) of the window (&plusmn;20% at 0.3); larger shifts -- discovered, or forced by <code>broad_alignment</code> -- are silently clipped to the edge. 0.5 at <code>template_frac=0.3</code> extends the reach to &plusmn;50%. Recorded on the alignment state so peptide-swap decoys (main and every <code>multi_scale_template_fracs</code> scale) search with the same reach, and also used when auto-calibrating the <code>broad_alignment</code> table. 0.0 (default) = previous behaviour.</td></tr>
         <tr><td class="key">MATCH_FEATURES_KWARGS.broad_alignment.enabled</td><td class="default">True</td><td class="effect">Centers each candidate's per-run template-match search_center on a precalibrated shift (constrained to <code>max_deviation</code>) instead of searching the whole image; the shift is applied to each run's own dict_ref-predicted window (not a window derived from the reference's), so template matching still refines locally. Auto-builds <code>RESULT_PATH/&lt;broad_alignment.table_filename&gt;</code> if missing (build-once-reuse cache, shared across <code>quantification_*</code> variants naming the same file; never rebuilt if present, even when calibration settings changed) via peptide-calibration + template match (<code>swaps.postprocessing.broad_alignment</code>) -- this is the table <code>match_features.py</code>'s <code>ShiftLookup</code> actually reads. No-ops with a warning if <code>align_images=False</code>.</td></tr>
+        <tr><td class="key">MATCH_FEATURES_KWARGS.broad_alignment.shift_source</td><td class="default">table</td><td class="effect">Where the forced shift comes from. "table": the calibrated shift table above. "zero": force (0, 0) for every run pair, with no table built or read. This is valid once <code>PREPARE_DICT.REF.RT_ALIGN</code> + <code>IM_ALIGN</code> have registered every run's crop window; the runner warns per axis if any run lacks per-run windows. <code>max_deviation</code>, <code>multi_scale_template_fracs</code> and the <code>delta_*</code> features work the same. With <code>max_deviation=0</code>, <code>rt_shift</code>/<code>im_shift</code>, their <code>_abs_scaled</code> and <code>_frac_&lt;x&gt;</code> variants are constant and are dropped from the FDR features; <code>delta_shift_*</code> then holds the free-search offset from the run's own window.</td></tr>
         <tr><td class="key">MATCH_FEATURES_KWARGS.broad_alignment.table_filename</td><td class="default">broad_alignment_shift_table.parquet</td><td class="effect">Shift-table file under <code>RESULT_PATH</code> that is read (and auto-calibrated if missing). Give each calibration setting (<code>calibration_n_peptides</code>, <code>template_match_rt_pad_frac</code>) its own name so variants sharing a <code>RESULT_PATH</code> never reuse or overwrite each other's table.</td></tr>
         <tr><td class="key">MATCH_FEATURES_KWARGS.broad_alignment.calibration_n_peptides</td><td class="default">500</td><td class="effect">RT-stratified peptides sampled for auto-calibration. Too few leaves most 0.4-min RT bins under the 10-sample minimum, so they borrow a neighbouring bin's shift (88% fallback bins on jigsaw <code>var_a/a000</code> at 500 vs 0% at 5000).</td></tr>
         <tr><td class="key">MATCH_FEATURES_KWARGS.broad_alignment.max_deviation</td><td class="default">0</td><td class="effect">Search radius (pixels) around the calibrated shift; 0 forces the exact calibrated shift and unlocks the <code>delta_*</code> FDR features (see Stage 4 below).</td></tr>

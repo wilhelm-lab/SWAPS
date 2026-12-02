@@ -41,11 +41,10 @@ from optimization.inference import (
 from prepare_dict.prepare_dict import (
     construct_dict_from_search_pivoted,
     dict_add_index_to_raw_file,
-    dict_add_im_index,
-    dict_add_rt_index,
+    dict_add_run_window_index,
     filter_maxquant_by_ok,
 )
-from prepare_dict.rt_alignment import per_run_rt_col, with_run_rt_window
+from prepare_dict.run_alignment import AXES, has_per_run_windows, with_run_windows
 from prepare_dict.search_engine_output_parser import sage_parser, fragpipe_psm_parser
 from postprocessing.rescore import (
     brew_with_percolator,
@@ -57,6 +56,7 @@ from postprocessing.rescore import (
     _PERCOLATOR_POST_PROCESSING_FLAGS,
 )
 from postprocessing.match_features import (
+    forced_shift_source,
     match_features_batches_parallel,
 )
 from postprocessing.broad_alignment import calibrate_broad_alignment, shift_table_path
@@ -162,6 +162,21 @@ def _save_effective_cfg(cfg, processing_kwargs: dict, result_path: str):
     with open(save_path, "w") as f:
         _yaml.dump(out, f, default_flow_style=False, sort_keys=False)
     logging.info("Saved effective config to %s", save_path)
+
+
+def _warn_if_windows_not_run_aligned(dict_ref: pd.DataFrame, raw_file_list: list):
+    """broad_alignment.shift_source='zero' assumes every run's crop window is
+    already registered (PREPARE_DICT.REF.RT_ALIGN + IM_ALIGN)."""
+    for axis in AXES:
+        missing = [r for r in raw_file_list if not has_per_run_windows(dict_ref, r, axis)]
+        if missing:
+            logging.warning(
+                "broad_alignment.shift_source='zero' but %d/%d runs have no per-run %s "
+                "window (enable PREPARE_DICT.REF.%s_ALIGN and rebuild dict_ref); "
+                "their %s drift is left uncorrected.",
+                len(missing), len(raw_file_list), axis.name.upper(),
+                axis.name.upper(), axis.name.upper(),
+            )
 
 
 def opt_scan_by_scan(config_path: str):
@@ -300,7 +315,7 @@ def opt_scan_by_scan(config_path: str):
             cfg_prepare_dict=cfg.PREPARE_DICT,
             evidence=evidence,  # type: ignore
             n_blocks_by_pept=1,
-            rt_offsets_path=os.path.join(cfg.RESULT_PATH, "rt_run_offsets.parquet"),
+            offsets_dir=cfg.RESULT_PATH,
         )
         dict_ref.to_pickle(os.path.join(cfg.RESULT_PATH, "dict_ref.pkl"))
 
@@ -345,49 +360,11 @@ def opt_scan_by_scan(config_path: str):
                     ms1scans,
                     dir_wo_extension,
                 )
-                # if not added_im_and_rt_index:
-                dict_ref = dict_add_im_index(
-                    dict_ref,
-                    mobility_values_df,
-                    "IM_search_left",
-                    "IM_search_center",
-                    "IM_search_right",
-                    idx_suffix=f"_ref_{dir_wo_extension}",
+                # per-run windows when PREPARE_DICT.REF.RT_ALIGN/IM_ALIGN
+                # added them, else the shared *_search_* windows
+                dict_ref = dict_add_run_window_index(
+                    dict_ref, mobility_values_df, ms1scans, dir_wo_extension
                 )
-                # per-run window when PREPARE_DICT.REF.RT_ALIGN added one,
-                # else the shared RT_search_* window
-                dict_ref = dict_add_rt_index(
-                    dict_ref,
-                    ms1scans,
-                    mq_rt_left_col=per_run_rt_col(dict_ref, dir_wo_extension, "RT_search_left"),
-                    mq_rt_center_col=per_run_rt_col(dict_ref, dir_wo_extension, "RT_search_center"),
-                    mq_rt_right_col=per_run_rt_col(dict_ref, dir_wo_extension, "RT_search_right"),
-                    idx_suffix=f"_ref_{dir_wo_extension}",
-                )
-                # coSWA: group-window frame/IM indices for confounder-group
-                # members, so match_features crops the representative image to
-                # the merged (union) window the SWA solve actually spans, not
-                # the representative's own narrower individual window. Guard on
-                # GroupIM_search_left (this block's first-consumed column) so a
-                # stale dict_ref.pkl predating these columns is skipped rather
-                # than crashing -- regenerate dict_ref.pkl to pick up the fix.
-                if "GroupIM_search_left" in dict_ref.columns:
-                    dict_ref = dict_add_im_index(
-                        dict_ref,
-                        mobility_values_df,
-                        "GroupIM_search_left",
-                        "GroupIM_search_center",
-                        "GroupIM_search_right",
-                        idx_suffix=f"_group_ref_{dir_wo_extension}",
-                    )
-                    dict_ref = dict_add_rt_index(
-                        dict_ref,
-                        ms1scans,
-                        mq_rt_left_col=per_run_rt_col(dict_ref, dir_wo_extension, "GroupRT_search_left"),
-                        mq_rt_center_col=None,
-                        mq_rt_right_col=per_run_rt_col(dict_ref, dir_wo_extension, "GroupRT_search_right"),
-                        idx_suffix=f"_group_ref_{dir_wo_extension}",
-                    )
                 # added_im_and_rt_index = True
 
                 # Save the updated dict_ref with added activation info to the result directory for downstream processing
@@ -422,7 +399,7 @@ def opt_scan_by_scan(config_path: str):
                 ms1scans=ms1scans,
                 parquet_file_stem=os.path.join(act_dir, "swa"),
                 batch_scan_indices=batch_scan_indices,
-                maxquant_result_ref_with_im_index_sortmz=with_run_rt_window(
+                maxquant_result_ref_with_im_index_sortmz=with_run_windows(
                     dict_ref, dir_wo_extension
                 ),
                 mobility_values=mobility_values_df,
@@ -481,7 +458,11 @@ def opt_scan_by_scan(config_path: str):
             else:
                 logging.info("Done: %s", d)
 
-    if cfg.MATCH_FEATURES_KWARGS.broad_alignment.enabled:
+    if cfg.MATCH_FEATURES_KWARGS.broad_alignment.enabled and (
+        forced_shift_source(processing_kwargs) == "zero"
+    ):
+        _warn_if_windows_not_run_aligned(dict_ref, raw_file_list)
+    elif cfg.MATCH_FEATURES_KWARGS.broad_alignment.enabled:
         broad_alignment_table_path = shift_table_path(cfg.RESULT_PATH, processing_kwargs)
         if os.path.exists(broad_alignment_table_path):
             logging.info(
@@ -644,6 +625,59 @@ def _filter_and_split_pp_by_msms(
     )
 
 
+def _select_fdr_feature_cols(processing_kwargs: dict) -> list:
+    """FDR feature columns the config guarantees a genuine value for."""
+    _align_images = bool(processing_kwargs.get("align_images", True))
+    _broad_alignment_cfg = processing_kwargs.get("broad_alignment", {})
+    # delta_shift_rt/im and delta_template_matching_score compare a
+    # max_deviation=0 forced rescore against the unconstrained global
+    # optimum over the same match_template surface (see
+    # _global_best_from_score_map) -- 0.0 sentinel everywhere else, which
+    # would look like "free search agrees exactly" rather than "not
+    # applicable", so only wire these in when every row has a genuine value.
+    _forced_rescore = (
+        _align_images
+        and bool(_broad_alignment_cfg.get("enabled", False))
+        and int(_broad_alignment_cfg.get("max_deviation", 5)) == 0
+    )
+    # shift_source='zero' + forced rescore: every shift is (0, 0), so the
+    # shift columns are constant; delta_shift_* carries the free-search offset
+    _keep_shift_cols = not (_forced_rescore and forced_shift_source(processing_kwargs) == "zero")
+    _base_feature_cols = [
+        "sift_similarities",
+        "zernike_similarities",
+        "sift_distance",
+        "zernike_distance",
+        "count_confounders",
+        "rt_profile_corr",
+        "im_profile_corr",
+    ]
+    if not _align_images:
+        # alignment skipped: shift always (0,0), score a fixed 0.0 sentinel
+        return _base_feature_cols
+
+    def _shift_cols(tag: str = "") -> list:
+        return [f"rt_shift{tag}", f"im_shift{tag}"] if _keep_shift_cols else []
+
+    def _delta_cols(tag: str = "") -> list:
+        return [f"delta_shift_rt{tag}", f"delta_shift_im{tag}", f"delta_template_matching_score{tag}"]
+
+    _feature_cols = (
+        (["im_shift_abs_scaled", "rt_shift_abs_scaled"] if _keep_shift_cols else [])
+        + _shift_cols()
+        + ["template_matching_score"]
+        + _base_feature_cols
+    )
+    if _forced_rescore:
+        _feature_cols += _delta_cols()
+        # extra template_frac scales (broad_alignment.multi_scale_template_fracs),
+        # suffixed "_frac_<x>"; match_features only populates them under forced rescore
+        for _frac in _broad_alignment_cfg.get("multi_scale_template_fracs", []):
+            _tag = f"_frac_{float(_frac)}"
+            _feature_cols += [f"template_matching_score{_tag}"] + _shift_cols(_tag) + _delta_cols(_tag)
+    return _feature_cols
+
+
 def _build_fdr_feature_cols(
     dict_ref: pd.DataFrame,
     processing_kwargs: dict,
@@ -664,72 +698,7 @@ def _build_fdr_feature_cols(
     tdc_df = tdc_df.merge(
         dict_ref[["mz_rank", "count_confounders"]], on="mz_rank", how="left"
     )
-    _align_images = bool(processing_kwargs.get("align_images", True))
-    _alignment_feature_cols = [
-        "im_shift_abs_scaled",
-        "rt_shift_abs_scaled",
-        "rt_shift",
-        "im_shift",
-        "template_matching_score",
-    ]
-    _base_feature_cols = [
-        # "im_shift_scaled",
-        # "rt_shift_scaled",
-        "sift_similarities",
-        "zernike_similarities",
-        "sift_distance",
-        "zernike_distance",
-        "count_confounders",
-        "rt_profile_corr",
-        "im_profile_corr",
-    ]
-    # rt_shift/im_shift/template_matching_score are meaningless when
-    # align_images=False (alignment is skipped, so shift is always (0,0)
-    # and the score a fixed 0.0 sentinel), but stay genuine per-candidate
-    # values under broad_alignment (search is centered on, not fixed to,
-    # the calibrated shift -- see align_images_to_reference's
-    # broad_alignment_max_deviation), so they remain useful FDR features.
-    _feature_cols = (
-        _base_feature_cols
-        if not _align_images
-        else _alignment_feature_cols + _base_feature_cols
-    )
-    # delta_shift_rt/im and delta_template_matching_score compare a
-    # max_deviation=0 forced rescore against the unconstrained global
-    # optimum over the same match_template surface (see
-    # _global_best_from_score_map) -- 0.0 sentinel everywhere else, which
-    # would look like "free search agrees exactly" rather than "not
-    # applicable" for every row if max_deviation != 0, so only wire these
-    # in when the config guarantees every row actually has a genuine
-    # value.
-    _broad_alignment_cfg = processing_kwargs.get("broad_alignment", {})
-    _broad_alignment_forced_rescore = (
-        _align_images
-        and bool(_broad_alignment_cfg.get("enabled", False))
-        and int(_broad_alignment_cfg.get("max_deviation", 5)) == 0
-    )
-    if _broad_alignment_forced_rescore:
-        _feature_cols = _feature_cols + [
-            "delta_shift_rt",
-            "delta_shift_im",
-            "delta_template_matching_score",
-        ]
-    # Extra template_frac scales (see MATCH_FEATURES_KWARGS.broad_alignment.
-    # multi_scale_template_fracs) -- same shape as the main-scale block
-    # above (rt_shift/im_shift/template_matching_score + delta_*), suffixed
-    # "_frac_<x>" per scale; only wired in under the same forced-rescore
-    # gating, since match_features.py only ever populates them there too.
-    if _broad_alignment_forced_rescore:
-        for _frac in _broad_alignment_cfg.get("multi_scale_template_fracs", []):
-            _tag = f"frac_{float(_frac)}"
-            _feature_cols = _feature_cols + [
-                f"template_matching_score_{_tag}",
-                f"rt_shift_{_tag}",
-                f"im_shift_{_tag}",
-                f"delta_shift_rt_{_tag}",
-                f"delta_shift_im_{_tag}",
-                f"delta_template_matching_score_{_tag}",
-            ]
+    _feature_cols = _select_fdr_feature_cols(processing_kwargs)
     _missing_feature_cols = [c for c in _feature_cols if c not in tdc_df.columns]
     if _missing_feature_cols:
         logging.warning(

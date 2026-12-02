@@ -537,6 +537,33 @@ def match_features_batches_parallel(
     )
 
 
+class ZeroShiftLookup:
+    """Forced (0, 0) for every run pair: per-run RT/IM windows
+    (PREPARE_DICT.REF.RT_ALIGN/IM_ALIGN) already register the crops."""
+
+    def lookup(self, reference_run: str, matched_run: str, rt_position: float) -> tuple[int, int]:
+        return (0, 0)
+
+
+def forced_shift_source(processing_kwargs: dict | None) -> str:
+    source = (processing_kwargs or {}).get("broad_alignment", {}).get("shift_source", "table")
+    if source not in ("table", "zero"):
+        raise ValueError(
+            "MATCH_FEATURES_KWARGS.broad_alignment.shift_source must be 'table' or "
+            f"'zero', got {source!r}."
+        )
+    return source
+
+
+def load_forced_shift_lookup(result_dir: str, processing_kwargs: dict | None):
+    if forced_shift_source(processing_kwargs) == "zero":
+        return ZeroShiftLookup()
+    # lazy: broad_alignment imports from this module
+    from .broad_alignment import build_shift_lookup, load_shift_table, shift_table_path
+
+    return build_shift_lookup(load_shift_table(shift_table_path(result_dir, processing_kwargs)))
+
+
 def _init_match_features_worker(
     dict_ref,
     raw_file_list,
@@ -559,10 +586,8 @@ def _init_match_features_worker(
         else dict_ref.drop_duplicates("mz_rank").set_index("mz_rank")
     )
     if bool((processing_kwargs or {}).get("broad_alignment", {}).get("enabled", False)):
-        from .broad_alignment import build_shift_lookup, load_shift_table, shift_table_path
-
-        _WORKER_CONTEXT["broad_alignment_lookup"] = build_shift_lookup(
-            load_shift_table(shift_table_path(result_dir, processing_kwargs))
+        _WORKER_CONTEXT["broad_alignment_lookup"] = load_forced_shift_lookup(
+            result_dir, processing_kwargs
         )
 
 
@@ -881,11 +906,7 @@ def match_features_batch(
         if _cached_lookup is not None:
             _shift_lookup = _cached_lookup
         else:
-            from .broad_alignment import build_shift_lookup, load_shift_table, shift_table_path
-
-            _shift_lookup = build_shift_lookup(
-                load_shift_table(shift_table_path(result_dir, processing_kwargs))
-            )
+            _shift_lookup = load_forced_shift_lookup(result_dir, processing_kwargs)
 
     # coSWA groups are stored on disk as a single row-set keyed by their
     # confounder_group_id (never duplicated to every member's mz_rank -- see

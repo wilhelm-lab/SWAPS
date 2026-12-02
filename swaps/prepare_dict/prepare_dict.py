@@ -30,10 +30,13 @@ from sklearn.model_selection import train_test_split
 from sklearn.linear_model import LinearRegression
 from peptdeep.pretrained_models import ModelManager
 from .search_engine_output_parser import sage_parser
-from .rt_alignment import (
-    add_per_run_rt_windows,
-    align_evidence_rt,
-    fit_run_rt_offsets,
+from .run_alignment import (
+    IM_AXIS,
+    RT_AXIS,
+    add_per_run_windows,
+    align_evidence,
+    fit_run_offsets,
+    per_run_col,
 )
 
 Logger = logging.getLogger(__name__)
@@ -586,6 +589,50 @@ def dict_add_rt_index(
 
     Logger.debug("dict_add_rt_index columns: %s", maxquant_df.columns)
     return maxquant_df
+
+
+def dict_add_run_window_index(
+    dict_ref: pd.DataFrame,
+    mobility_values_df: pd.DataFrame,
+    ms1scans: pd.DataFrame,
+    run: str,
+    include_group: bool = True,
+) -> pd.DataFrame:
+    """Frame/IM index columns (*_ref_{run}, and *_group_ref_{run} for coSWA
+    group windows) from the run's own windows when RT_ALIGN/IM_ALIGN added
+    them, else the shared ones."""
+
+    def col(c):
+        return per_run_col(dict_ref, run, c)
+
+    dict_ref = dict_add_im_index(
+        dict_ref, mobility_values_df,
+        col("IM_search_left"), col("IM_search_center"), col("IM_search_right"),
+        idx_suffix=f"_ref_{run}",
+    )
+    dict_ref = dict_add_rt_index(
+        dict_ref, ms1scans,
+        mq_rt_left_col=col("RT_search_left"),
+        mq_rt_center_col=col("RT_search_center"),
+        mq_rt_right_col=col("RT_search_right"),
+        idx_suffix=f"_ref_{run}",
+    )
+    # coSWA: crop the representative image to the merged (union) window the
+    # SWA solve spans; a stale dict_ref.pkl without Group* columns is skipped
+    if include_group and "GroupIM_search_left" in dict_ref.columns:
+        dict_ref = dict_add_im_index(
+            dict_ref, mobility_values_df,
+            col("GroupIM_search_left"), col("GroupIM_search_center"), col("GroupIM_search_right"),
+            idx_suffix=f"_group_ref_{run}",
+        )
+        dict_ref = dict_add_rt_index(
+            dict_ref, ms1scans,
+            mq_rt_left_col=col("GroupRT_search_left"),
+            mq_rt_center_col=None,
+            mq_rt_right_col=col("GroupRT_search_right"),
+            idx_suffix=f"_group_ref_{run}",
+        )
+    return dict_ref
 
 
 def dict_add_mz_rank(maxquant_dict_df: pd.DataFrame):
@@ -1612,16 +1659,39 @@ def filter_maxquant_by_ok(
     return evidence_rescore_001fdr
 
 
+def _fit_enabled_run_offsets(evidence, cfg_ref, offsets_dir: Optional[str] = None):
+    """RunOffsets for each of REF.RT_ALIGN / REF.IM_ALIGN that is enabled."""
+    fitted = []
+    for axis, align_cfg in ((RT_AXIS, cfg_ref.RT_ALIGN), (IM_AXIS, cfg_ref.IM_ALIGN)):
+        if not align_cfg.ENABLED:
+            continue
+        offsets = fit_run_offsets(
+            evidence,
+            axis,
+            bin_width=float(align_cfg.BIN_WIDTH),
+            min_runs=int(align_cfg.MIN_RUNS),
+            smooth_bins=int(align_cfg.SMOOTH_BINS),
+            min_bin_anchors=int(align_cfg.MIN_BIN_ANCHORS),
+        )
+        if offsets_dir is not None:
+            offsets.to_frame().to_parquet(
+                os.path.join(offsets_dir, f"{axis.name}_run_offsets.parquet"), index=False
+            )
+        fitted.append(offsets)
+    return fitted
+
+
 def construct_dict_from_search_pivoted(
     cfg_prepare_dict,
     evidence: pd.DataFrame,
     # rt_values_df: pd.DataFrame,
     # mobility_values_df: pd.DataFrame,
     n_blocks_by_pept: int = 1,
-    rt_offsets_path: Optional[str] = None,
+    offsets_dir: Optional[str] = None,
 ):
-    """rt_offsets_path: where to write the fitted per-run RT offset curve
-    (long table) when PREPARE_DICT.REF.RT_ALIGN is enabled."""
+    """offsets_dir: where to write the fitted per-run offset curves
+    ({rt,im}_run_offsets.parquet, long tables) when PREPARE_DICT.REF.RT_ALIGN /
+    IM_ALIGN are enabled."""
 
     evidence_cleaned = cleanup_maxquant(
         evidence,
@@ -1657,22 +1727,12 @@ def construct_dict_from_search_pivoted(
             )
             evidence_cleaned = evidence_cleaned[~still_null]
     evidence_pivoted = pivot_psm_by_mz_rank(evidence_cleaned)
-    rt_align_cfg = cfg_prepare_dict.REF.RT_ALIGN
-    rt_offsets = None
+    run_offsets = _fit_enabled_run_offsets(evidence_cleaned, cfg_prepare_dict.REF, offsets_dir)
+    # window stats (apex spread, centre) on the consensus axes; the pivoted
+    # per-run {run}_RT/IM columns above keep each run's raw values
     evidence_for_range = evidence_cleaned
-    if rt_align_cfg.ENABLED:
-        rt_offsets = fit_run_rt_offsets(
-            evidence_cleaned,
-            bin_width=float(rt_align_cfg.BIN_WIDTH),
-            min_runs=int(rt_align_cfg.MIN_RUNS),
-            smooth_bins=int(rt_align_cfg.SMOOTH_BINS),
-            min_bin_anchors=int(rt_align_cfg.MIN_BIN_ANCHORS),
-        )
-        if rt_offsets_path is not None:
-            rt_offsets.to_frame().to_parquet(rt_offsets_path, index=False)
-        # window stats (apex spread, centre) in consensus time; the pivoted
-        # per-run {run}_RT columns above keep each run's raw RT
-        evidence_for_range = align_evidence_rt(evidence_cleaned, rt_offsets)
+    for offsets in run_offsets:
+        evidence_for_range = align_evidence(evidence_for_range, offsets)
     evidence_group_summary = get_rt_im_range(
         evidence_for_range,
         id_cols=["Sequence", "Modifications", "Charge", "Proteins"],
@@ -1705,10 +1765,10 @@ def construct_dict_from_search_pivoted(
         )
 
     evidence_group_summary = dict_add_mz_len(maxquant_dict_df=evidence_group_summary)
-    if rt_offsets is not None:
-        evidence_group_summary = add_per_run_rt_windows(
+    for offsets in run_offsets:
+        evidence_group_summary = add_per_run_windows(
             evidence_group_summary,
-            rt_offsets,
+            offsets,
             runs=evidence_cleaned["Raw file"].dropna().unique(),
         )
 

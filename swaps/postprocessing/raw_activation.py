@@ -29,7 +29,7 @@ the table reconstructs as 0 in helper.parquet_df_to_dense_frame either way.
 
 If the run doesn't yet have its own MS1_frame_idx_left_ref_<run>/etc.
 columns in dict_ref, they're added here (dict_add_index_to_raw_file/
-dict_add_im_index/dict_add_rt_index -- the exact same calls
+dict_add_run_window_index -- the exact same call
 sbs_runner_ims.py's real Stage-2 loop makes) and the updated dict_ref is
 saved back to dict_ref_with_activation.pkl, same as Stage 2 does. coSWA
 confounder-group window columns (Group*) are NOT computed here -- this is a
@@ -54,7 +54,7 @@ from optimization.inference import init_parquet_scheme
 from postprocessing.helper import _SORTED_ACTIVATION_FILENAME, _SORTED_ROW_GROUP_SIZE
 from postprocessing.plot_raw_rt_im_image import _raw_rt_im_image
 from postprocessing.broad_alignment_image_based import _resolve_raw_file_paths
-from prepare_dict.prepare_dict import dict_add_im_index, dict_add_index_to_raw_file, dict_add_rt_index
+from prepare_dict.prepare_dict import dict_add_index_to_raw_file, dict_add_run_window_index
 from utils.config import get_cfg_defaults, merge_cfg_from_file
 from utils.ims_utils import export_im_and_ms1scans, load_dotd_data
 from utils.singleton_swaps_optimization import swaps_optimization_cfg
@@ -104,11 +104,9 @@ def build_raw_activation_for_raw_file(
     if f"MS1_frame_idx_left_ref_{raw_file}" not in dict_ref.columns:
         logger.info("Adding RT/IM index columns for %s to dict_ref", raw_file)
         dict_ref = dict_add_index_to_raw_file(dict_ref, mobility_values_df, ms1scans, raw_file)
-        dict_ref = dict_add_im_index(
-            dict_ref, mobility_values_df, "IM_search_left", "IM_search_center", "IM_search_right",
-            idx_suffix=f"_ref_{raw_file}",
+        dict_ref = dict_add_run_window_index(
+            dict_ref, mobility_values_df, ms1scans, raw_file, include_group=False
         )
-        dict_ref = dict_add_rt_index(dict_ref, ms1scans, idx_suffix=f"_ref_{raw_file}")
 
     dict_ref_by_mz = dict_ref.drop_duplicates("mz_rank").set_index("mz_rank")
 
