@@ -123,18 +123,19 @@ def _fit_two_component_gmm(vals: np.ndarray, random_state: int = 2024):
     return gmm, gmm_input, transform, use_log2
 
 
-def _save_gmm_fit_plot(gmm_input: np.ndarray, gmm: GaussianMixture, order: np.ndarray,
-                        use_log2: bool, save_path: str, save_svg: bool = True) -> None:
-    '''Overlays the fitted 2-component mixture (each weighted component
-    density + their sum) on a histogram of gmm_input, saved as PNG
-    (+ sibling .svg unless save_svg=False).'''
+def plot_gmm_fit(gmm_input: np.ndarray, gmm: GaussianMixture, order: np.ndarray,
+                 use_log2: bool, ax=None, bins: int = 100):
+    '''Fitted 2-component mixture (each weighted component density + their sum)
+    over a histogram of gmm_input, drawn into *ax* (new figure if None).
+    Returns the axes.'''
     means = gmm.means_.ravel()[order]
     stds = np.sqrt(gmm.covariances_.ravel()[order])
     weights = gmm.weights_[order]
 
-    fig, ax = plt.subplots(figsize=(8, 5))
+    if ax is None:
+        _, ax = plt.subplots(figsize=(8, 5))
     xs = np.linspace(gmm_input.min(), gmm_input.max(), 500)
-    ax.hist(gmm_input.ravel(), bins=100, density=True, color="lightgray", edgecolor="white",
+    ax.hist(gmm_input.ravel(), bins=bins, density=True, color="lightgray", edgecolor="white",
             label="non-zero pixels")
     mixture_pdf = np.zeros_like(xs)
     for i, (w, m, s) in enumerate(zip(weights, means, stds)):
@@ -144,6 +145,14 @@ def _save_gmm_fit_plot(gmm_input: np.ndarray, gmm: GaussianMixture, order: np.nd
     ax.plot(xs, mixture_pdf, color="black", linestyle="--", linewidth=2, label="mixture")
     ax.set_xlabel("log2(1 + pixel intensity)" if use_log2 else "pixel intensity")
     ax.set_ylabel("density")
+    return ax
+
+
+def _save_gmm_fit_plot(gmm_input: np.ndarray, gmm: GaussianMixture, order: np.ndarray,
+                        use_log2: bool, save_path: str, save_svg: bool = True) -> None:
+    '''plot_gmm_fit saved as PNG (+ sibling .svg unless save_svg=False).'''
+    ax = plot_gmm_fit(gmm_input, gmm, order, use_log2)
+    fig = ax.figure
     ax.set_title("floor_extraction: 2-component Gaussian mixture fit to sampled non-zero pixels")
     ax.legend(loc="upper right")
     fig.tight_layout()
@@ -151,6 +160,47 @@ def _save_gmm_fit_plot(gmm_input: np.ndarray, gmm: GaussianMixture, order: np.nd
     if save_svg:
         fig.savefig(os.path.splitext(save_path)[0] + ".svg", bbox_inches="tight")
     plt.close(fig)
+
+
+def sample_nonzero_pixels(
+    dict_ref: pd.DataFrame,
+    raw_file_list: list,
+    result_dir: str,
+    n_candidates: int = 100,
+    seed: int = 789,
+) -> tuple:
+    '''Pooled non-zero pixel values of every (mz_rank, run) image for n_candidates
+    random mz_ranks (see estimate_dataset_noise_level). Returns (values, n_images).'''
+    rng = np.random.default_rng(seed)
+    dict_ref_by_mz = dict_ref.set_index("mz_rank") if dict_ref.index.name != "mz_rank" else dict_ref
+    sample_mz_ranks = [
+        int(m) for m in rng.choice(
+            dict_ref["mz_rank"].values, size=min(n_candidates, len(dict_ref)), replace=False
+        )
+    ]
+
+    nonzero_pixel_values = []
+    n_images = 0
+    for rf in raw_file_list:
+        act_dir = os.path.join(result_dir, rf, "activation")
+        act_df = load_peptide_batch_df_from_partquet(act_dir, sample_mz_ranks)
+        act_by_mz = {int(mz): sub for mz, sub in act_df.groupby("mz_rank", sort=False)}
+        for mz_rank in sample_mz_ranks:
+            sub = act_by_mz.get(mz_rank)
+            if sub is None or sub.empty:
+                continue
+            image, _, _ = get_pept_act_from_parquet(sub, mz_rank, dict_ref_by_mz, rf)
+            nonzero_vals = image[image > 0].astype(float)
+            if nonzero_vals.size:
+                nonzero_pixel_values.append(nonzero_vals)
+                n_images += 1
+
+    if not nonzero_pixel_values:
+        raise ValueError(
+            "floor_extraction: no non-zero pixels found in any sampled "
+            "candidate -- cannot estimate noise level. Check n_candidates_sampled."
+        )
+    return np.concatenate(nonzero_pixel_values), n_images
 
 
 def estimate_dataset_noise_level(
@@ -192,36 +242,9 @@ def estimate_dataset_noise_level(
     n_images, n_pixels, and the fitted component weights/means/stds (in
     the same, possibly log2(1+x)-transformed, space the fit ran in) for
     logging.'''
-    rng = np.random.default_rng(seed)
-    dict_ref_by_mz = dict_ref.set_index("mz_rank") if dict_ref.index.name != "mz_rank" else dict_ref
-    sample_mz_ranks = [
-        int(m) for m in rng.choice(
-            dict_ref["mz_rank"].values, size=min(n_candidates, len(dict_ref)), replace=False
-        )
-    ]
-
-    nonzero_pixel_values = []
-    n_images = 0
-    for rf in raw_file_list:
-        act_dir = os.path.join(result_dir, rf, "activation")
-        act_df = load_peptide_batch_df_from_partquet(act_dir, sample_mz_ranks)
-        act_by_mz = {int(mz): sub for mz, sub in act_df.groupby("mz_rank", sort=False)}
-        for mz_rank in sample_mz_ranks:
-            sub = act_by_mz.get(mz_rank)
-            if sub is None or sub.empty:
-                continue
-            image, _, _ = get_pept_act_from_parquet(sub, mz_rank, dict_ref_by_mz, rf)
-            nonzero_vals = image[image > 0].astype(float)
-            if nonzero_vals.size:
-                nonzero_pixel_values.append(nonzero_vals)
-                n_images += 1
-
-    if not nonzero_pixel_values:
-        raise ValueError(
-            "floor_extraction: no non-zero pixels found in any sampled "
-            "candidate -- cannot estimate noise level. Check n_candidates_sampled."
-        )
-    all_nonzero_vals = np.concatenate(nonzero_pixel_values)
+    all_nonzero_vals, n_images = sample_nonzero_pixels(
+        dict_ref, raw_file_list, result_dir, n_candidates=n_candidates, seed=seed
+    )
 
     gmm, gmm_input, _, use_log2 = _fit_two_component_gmm(all_nonzero_vals)
     order = np.argsort(gmm.means_.ravel())

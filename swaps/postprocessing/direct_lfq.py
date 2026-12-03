@@ -378,8 +378,17 @@ def plot_protein_quant(
     cond_A_keyword: str = "HYE124_A",
     cond_B_keyword: str = "HYE124_B",
     min_valid_per_cond: int = 2,
+    axes: Optional[tuple] = None,
 ):
-    plt.rcParams.update({"font.size": annot_fontsize})
+    """Per-organism count bar | log2 ratio vs intensity scatter (+LOWESS) | ratio density.
+
+    ``axes``: (ax_bar, ax_scatter, ax_kde) to draw into existing axes (e.g. a
+    multi-panel figure) instead of a new figure -- any of them may be None to skip
+    that part; rcParams, layout and saving are then left to the caller.
+    """
+    external_axes = axes is not None
+    if not external_axes:
+        plt.rcParams.update({"font.size": annot_fontsize})
     qdf, n_total_proteins = _prepare_qdf_from_combined_protein(
         combined_protein=combined_protein,
         int_col_keyword=int_col_keyword,
@@ -401,28 +410,33 @@ def plot_protein_quant(
     if not organisms_present:
         organisms_present = sorted(qdf["Organism"].dropna().unique().tolist())
 
-    fig = plt.figure(figsize=(12, 6))
-    gs = GridSpec(1, 3, width_ratios=[1, 3, 1], wspace=0.25)
-    ax_bar = fig.add_subplot(gs[0, 0])
-    ax_scatter = fig.add_subplot(gs[0, 1])
-    ax_kde = fig.add_subplot(gs[0, 2], sharey=ax_scatter)
+    if external_axes:
+        ax_bar, ax_scatter, ax_kde = axes
+        fig = ax_scatter.figure
+    else:
+        fig = plt.figure(figsize=(12, 6))
+        gs = GridSpec(1, 3, width_ratios=[1, 3, 1], wspace=0.25)
+        ax_bar = fig.add_subplot(gs[0, 0])
+        ax_scatter = fig.add_subplot(gs[0, 1])
+        ax_kde = fig.add_subplot(gs[0, 2], sharey=ax_scatter)
 
     # Left: bar plot of quantifiable protein counts per organism.
     count_df = qdf.groupby("Organism").size().reindex(organisms_present).fillna(0)
-    x_pos = np.arange(len(count_df.index))
-    ax_bar.bar(
-        x_pos,
-        count_df.values,  # type: ignore[union-attr]
-        color=[color_map[o] for o in count_df.index],
-    )
-    ax_bar.set_ylabel("Quantified Proteins Count")
-    ax_bar.set_xticks(x_pos)
-    ax_bar.set_xticklabels([label_map.get(x, x) for x in count_df.index], rotation=90)
-    ax_bar.set_ylim(bar_ylim[0], bar_ylim[1])
-    for i, v in enumerate(count_df.values):
-        ax_bar.text(
-            i, v, str(int(v)), ha="center", va="bottom", fontsize=annot_fontsize * 0.8
+    if ax_bar is not None:
+        x_pos = np.arange(len(count_df.index))
+        ax_bar.bar(
+            x_pos,
+            count_df.values,  # type: ignore[union-attr]
+            color=[color_map[o] for o in count_df.index],
         )
+        ax_bar.set_ylabel("Quantified Proteins Count")
+        ax_bar.set_xticks(x_pos)
+        ax_bar.set_xticklabels([label_map.get(x, x) for x in count_df.index], rotation=90)
+        ax_bar.set_ylim(bar_ylim[0], bar_ylim[1])
+        for i, v in enumerate(count_df.values):
+            ax_bar.text(
+                i, v, str(int(v)), ha="center", va="bottom", fontsize=annot_fontsize * 0.8
+            )
 
     # Middle: scatter plot (rasterized points to keep vector export lightweight).
     sns.scatterplot(
@@ -503,34 +517,38 @@ def plot_protein_quant(
     ax_scatter.axhline(2, color="black", linewidth=0.8, linestyle=":")
 
     # Right: marginal ratio density per organism.
-    for org in organisms_present:
-        sub = qdf[qdf["Organism"] == org]
-        if sub.empty:
-            continue
-        if sub["ratio"].nunique(dropna=True) > 1:
-            sns.kdeplot(
-                y=sub["ratio"],
-                ax=ax_kde,
-                color=color_map[org],
-                fill=True,
-                alpha=0.4,
-                linewidth=1,
-            )
-        if org in stats.index:
-            ax_kde.axhline(
-                stats.loc[org, "q1"], color=color_map[org], linewidth=1, linestyle="--"
-            )
-            ax_kde.axhline(stats.loc[org, "median"], color=color_map[org], linewidth=1)
-            ax_kde.axhline(
-                stats.loc[org, "q3"], color=color_map[org], linewidth=1, linestyle="--"
-            )
+    if ax_kde is not None:
+        for org in organisms_present:
+            sub = qdf[qdf["Organism"] == org]
+            if sub.empty:
+                continue
+            if sub["ratio"].nunique(dropna=True) > 1:
+                sns.kdeplot(
+                    y=sub["ratio"],
+                    ax=ax_kde,
+                    color=color_map[org],
+                    fill=True,
+                    alpha=0.4,
+                    linewidth=1,
+                )
+            if org in stats.index:
+                ax_kde.axhline(
+                    stats.loc[org, "q1"], color=color_map[org], linewidth=1, linestyle="--"
+                )
+                ax_kde.axhline(stats.loc[org, "median"], color=color_map[org], linewidth=1)
+                ax_kde.axhline(
+                    stats.loc[org, "q3"], color=color_map[org], linewidth=1, linestyle="--"
+                )
 
-    ax_kde.set_xlabel("Density")
-    ax_kde.set_ylabel("")
-    ax_kde.tick_params(labelleft=False)
-    ax_kde.axhline(0, color="black", linewidth=0.8, linestyle=":")
-    ax_kde.axhline(-1, color="black", linewidth=0.8, linestyle=":")
-    ax_kde.axhline(2, color="black", linewidth=0.8, linestyle=":")
+        ax_kde.set_xlabel("Density")
+        ax_kde.set_ylabel("")
+        ax_kde.tick_params(labelleft=False)
+        ax_kde.axhline(0, color="black", linewidth=0.8, linestyle=":")
+        ax_kde.axhline(-1, color="black", linewidth=0.8, linestyle=":")
+        ax_kde.axhline(2, color="black", linewidth=0.8, linestyle=":")
+
+    if external_axes:
+        return qdf
     plt.tight_layout()
 
     if fig_dir:

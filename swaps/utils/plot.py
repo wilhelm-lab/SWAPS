@@ -1959,13 +1959,21 @@ def plot_match_type_comparison(
     fig_dir: Optional[str] = None,
     fig_name_suffix: str = "",
     baseline_label: str = "IonQuant",
+    show_counts: bool = True,
+    ax: Optional[plt.Axes] = None,
 ) -> tuple:
     """Side-by-side stacked bar comparison of Match Type counts for SWAPS vs IonQuant.
 
     For each experiment extracted from column names, draws two adjacent stacked
     bars — IonQuant (left, solid) and SWAPS (right, hatched). Experiments are
-    sorted lexicographically by their extracted label.
+    sorted lexicographically by their extracted label. Columns sharing a label
+    (replicates) are aggregated: bar segments show the mean count, with
+    error bars of the sample std (ddof=1; 0 for a single replicate) at each
+    segment's cumulative top.
 
+    ``show_counts=False`` omits the count text on each stack segment.
+    ``ax``: draw into this existing axes (e.g. a multi-panel figure) instead of a
+    new figure; saving/showing is then left to the caller.
     ``label_fn``: callable ``(col_name: str) -> str`` applied to each Match Type
     column to produce the x-axis label. Defaults to extracting the first 5-or-6
     digit run number. Use ``label_fn_from_part(n)`` to extract the nth
@@ -2018,13 +2026,14 @@ def plot_match_type_comparison(
 
     def _build_counts(
         df: pd.DataFrame, quant_keyword: Optional[str] = None
-    ) -> pd.DataFrame:
+    ) -> tuple:
+        """Per-label (mean, std) of category counts across columns sharing a label (replicates)."""
         if is_quant:
             assert (
                 quant_keyword
             ), "swaps_quant_keyword / iq_quant_keyword must be set when is_quant=True"
             quant_cols = [c for c in df.columns if quant_keyword in c]
-            counts_dict = {}
+            col_counts = []
             for col in quant_cols:
                 label = label_fn(col)
                 vals = pd.to_numeric(df[col], errors="coerce")
@@ -2034,14 +2043,14 @@ def plot_match_type_comparison(
                         "Not Quantified": (vals <= quant_thres).sum(),
                     }
                 )
-                counts_dict[label] = vc
+                col_counts.append((label, vc))
         else:
             match_cols = [c for c in df.columns if match_type_col_keyword in c]
             # Baseline tables can flag ions their quantification output has no row for at
             # all (Sage's "In LFQ" column): those are their own category in every run
             # instead of Zero Quant / unmatched.
             not_in_lfq = ~df["In LFQ"].astype(bool) if "In LFQ" in df.columns else None
-            counts_dict = {}
+            col_counts = []
             for col in match_cols:
                 label = label_fn(col)
                 int_col = (
@@ -2066,13 +2075,14 @@ def plot_match_type_comparison(
                 if not_in_lfq is not None:
                     mt_series = mt_series.mask(not_in_lfq, "Not in LFQ")
                 vc = mt_series.value_counts(dropna=True)
-                counts_dict[label] = vc
-        counts = pd.DataFrame(counts_dict).T.fillna(0)
+                col_counts.append((label, vc))
+        counts = pd.DataFrame([vc for _, vc in col_counts]).fillna(0)
+        grouped = counts.groupby([lbl for lbl, _ in col_counts])
         ordered = [c for c in stack_order if c in counts.columns]
-        return counts[ordered]
+        return grouped.mean()[ordered], grouped.std(ddof=1).fillna(0)[ordered]
 
-    counts_iq = _build_counts(df_ionquant, quant_keyword=iq_quant_keyword)
-    counts_sw = _build_counts(df_swaps, quant_keyword=swaps_quant_keyword)
+    counts_iq, std_iq = _build_counts(df_ionquant, quant_keyword=iq_quant_keyword)
+    counts_sw, std_sw = _build_counts(df_swaps, quant_keyword=swaps_quant_keyword)
 
     # align both to the same experiment order; each source keeps its own category order
     exp_ids = sorted(counts_iq.index.union(counts_sw.index))
@@ -2080,6 +2090,8 @@ def plot_match_type_comparison(
     sw_cats = [c for c in stack_order if c in counts_sw.columns]
     counts_iq = counts_iq.reindex(index=exp_ids, columns=iq_cats, fill_value=0)
     counts_sw = counts_sw.reindex(index=exp_ids, columns=sw_cats, fill_value=0)
+    std_iq = std_iq.reindex(index=exp_ids, columns=iq_cats, fill_value=0)
+    std_sw = std_sw.reindex(index=exp_ids, columns=sw_cats, fill_value=0)
 
     Logger.info(
         "plot_match_type_comparison IonQuant counts:\n%s", counts_iq.to_string()
@@ -2094,9 +2106,13 @@ def plot_match_type_comparison(
     x_iq = x_centers - (bar_w / 2 + gap / 2)
     x_sw = x_centers + (bar_w / 2 + gap / 2)
 
-    fig, ax = plt.subplots(figsize=(max(8, n * 1.2 + 2), 6), constrained_layout=True)
+    external_ax = ax is not None
+    if external_ax:
+        fig = ax.figure
+    else:
+        fig, ax = plt.subplots(figsize=(max(8, n * 1.2 + 2), 6), constrained_layout=True)
 
-    def _draw_stacked(x_pos, counts_df, cats, hatch=None):
+    def _draw_stacked(x_pos, counts_df, std_df, cats, hatch=None):
         bottoms = np.zeros(n)
         for cat in cats:
             vals = counts_df[cat].values
@@ -2110,20 +2126,30 @@ def plot_match_type_comparison(
                 edgecolor="white" if hatch is None else "black",
                 label=cat,
             )
+            if std_df[cat].any():
+                ax.errorbar(
+                    x_pos,
+                    bottoms + vals,
+                    yerr=std_df[cat].values,
+                    fmt="none",
+                    ecolor="black",
+                    capsize=3,
+                    elinewidth=1,
+                )
             for bar, v in zip(bars, vals):
-                if v > 0:
+                if show_counts and v > 0:
                     ax.text(
                         bar.get_x() + bar.get_width() / 2,
                         bar.get_y() + v / 2,
-                        str(int(v)),
+                        f"{v:.0f}",
                         ha="center",
                         va="center",
                         fontsize=10,
                     )
             bottoms += vals
 
-    _draw_stacked(x_iq, counts_iq, iq_cats, hatch=None)
-    _draw_stacked(x_sw, counts_sw, sw_cats, hatch="//")
+    _draw_stacked(x_iq, counts_iq, std_iq, iq_cats, hatch=None)
+    _draw_stacked(x_sw, counts_sw, std_sw, sw_cats, hatch="//")
 
     ax.set_xlim(x_iq[0] - bar_w / 2 - 0.25, x_sw[-1] + bar_w / 2 + 0.25)
     ax.set_xticks(x_centers)
@@ -2158,7 +2184,9 @@ def plot_match_type_comparison(
     )
 
     fig_name = f"match_type_comparison{fig_name_suffix}"
-    if fig_dir is not None:
+    if external_ax:
+        pass
+    elif fig_dir is not None:
         os.makedirs(fig_dir, exist_ok=True)
         fig.savefig(
             os.path.join(fig_dir, f"{fig_name}.png"), dpi=300, bbox_inches="tight"
@@ -2184,8 +2212,14 @@ def plot_intensity_correlation_by_match_type(
     fig_dir: Optional[str] = None,
     fig_name_suffix: str = "",
     baseline_label: str = "IonQuant",
+    ax: Optional[plt.Axes] = None,
+    show_annotations: bool = True,
 ) -> tuple:
     """Bar plot with error bars of pairwise Pearson correlations of log2 intensities.
+
+    ``ax``: draw into this existing axes instead of a new figure (saving/showing is
+    then left to the caller). ``show_annotations=False`` drops the per-bar
+    "mean / n≈" text.
 
     For each of the C(n_runs, 2) experiment pairs, computes Pearson r on
     log2-transformed intensities after filtering rows by Match Type combination.
@@ -2262,7 +2296,11 @@ def plot_intensity_correlation_by_match_type(
     iq_color = "tomato"
     sw_color = "steelblue"
 
-    fig, ax = plt.subplots(figsize=(max(8, n * 1.5 + 2), 5), constrained_layout=True)
+    external_ax = ax is not None
+    if external_ax:
+        fig = ax.figure
+    else:
+        fig, ax = plt.subplots(figsize=(max(8, n * 1.5 + 2), 5), constrained_layout=True)
 
     def _draw_bars(x_pos, corrs, counts, color, hatch, label):
         means = [np.mean(corrs[c]) if corrs[c] else np.nan for c in conditions]
@@ -2283,7 +2321,7 @@ def plot_intensity_correlation_by_match_type(
             label=label,
         )
         for bar, m, s, avg_n in zip(bar_containers, means, stds, avg_ns):
-            if not np.isnan(m):
+            if show_annotations and not np.isnan(m):
                 n_label = f"n≈{avg_n:,.0f}" if not np.isnan(avg_n) else "n=NA"
                 ax.text(
                     bar.get_x() + bar.get_width() / 2,
@@ -2308,7 +2346,9 @@ def plot_intensity_correlation_by_match_type(
     ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left")
 
     fig_name = f"intensity_correlation_match_type{fig_name_suffix}"
-    if fig_dir is not None:
+    if external_ax:
+        pass
+    elif fig_dir is not None:
         os.makedirs(fig_dir, exist_ok=True)
         fig.savefig(
             os.path.join(fig_dir, f"{fig_name}.png"), dpi=300, bbox_inches="tight"
@@ -2336,6 +2376,8 @@ def plot_feature_roc_curves(
     label_col: str = "label",
     fig_dir: Optional[str] = None,
     fig_name_suffix: str = "",
+    ax: Optional[plt.Axes] = None,
+    colors: Optional[dict] = None,
 ) -> tuple:
     """ROC curve per feature (target vs. decoy) from a percolator input table.
 
@@ -2343,13 +2385,23 @@ def plot_feature_roc_curves(
     (+1 target, -1 decoy). A feature anti-correlated with the label
     (AUC < 0.5) has its score sign-flipped so the curve/AUC reflect
     discriminative power regardless of polarity.
+
+    ``ax``: draw into this existing axes instead of a new figure (saving/showing is
+    then left to the caller). ``colors``: {feature: color}, e.g. to keep one
+    feature's color fixed across panels (default: tab10 in *features* order).
     """
     y = (percolator_input[label_col] == 1).astype(int)
 
-    fig, ax = plt.subplots(figsize=(6, 6))
-    palette = sns.color_palette("tab10", n_colors=len(features))
+    external_ax = ax is not None
+    if external_ax:
+        fig = ax.figure
+    else:
+        fig, ax = plt.subplots(figsize=(6, 6))
+    if colors is None:
+        colors = dict(zip(features, sns.color_palette("tab10", n_colors=len(features))))
     lines_with_auc = []
-    for feat, color in zip(features, palette):
+    for feat in features:
+        color = colors[feat]
         score = percolator_input[feat]
         auc = roc_auc_score(y, score)
         if auc < 0.5:
@@ -2367,10 +2419,13 @@ def plot_feature_roc_curves(
     lines_with_auc.sort(key=lambda x: x[0], reverse=True)
     handles = [line for _, line in lines_with_auc]
     ax.legend(handles=handles, labels=[h.get_label() for h in handles], loc="lower right", fontsize=8)
-    fig.tight_layout()
 
     fig_name = f"feature_roc_curves{fig_name_suffix}"
-    if fig_dir is not None:
+    if not external_ax:
+        fig.tight_layout()
+    if external_ax:
+        pass
+    elif fig_dir is not None:
         os.makedirs(fig_dir, exist_ok=True)
         fig.savefig(
             os.path.join(fig_dir, f"{fig_name}.png"), dpi=300, bbox_inches="tight"
