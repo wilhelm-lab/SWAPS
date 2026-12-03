@@ -158,8 +158,8 @@ def test_to_frame_long_table(drift_evidence):
     assert set(t.run) == set(RUNS)
 
 
-def test_rt_align_disabled_by_default():
-    assert swaps_optimization_cfg.PREPARE_DICT.REF.RT_ALIGN.ENABLED is False
+def test_rt_align_enabled_by_default():
+    assert swaps_optimization_cfg.PREPARE_DICT.REF.RT_ALIGN.ENABLED is True
 
 
 # --------------------------------------------------------------------- IM
@@ -253,6 +253,7 @@ def test_has_per_run_windows():
 def test_fit_enabled_run_offsets_follows_flags_and_writes(im_drift_evidence, tmp_path):
     ref = swaps_optimization_cfg.PREPARE_DICT.REF.clone()
     ref.defrost()
+    ref.RT_ALIGN.ENABLED = ref.IM_ALIGN.ENABLED = False
     assert _fit_enabled_run_offsets(im_drift_evidence, ref, str(tmp_path)) == []
     ref.IM_ALIGN.ENABLED = True
     fitted = _fit_enabled_run_offsets(im_drift_evidence, ref, str(tmp_path))
@@ -281,5 +282,5 @@ def test_dict_add_run_window_index_uses_run_windows():
     assert "mobility_values_index_left_group_ref_A" not in a.columns
 
 
-def test_im_align_disabled_by_default():
-    assert swaps_optimization_cfg.PREPARE_DICT.REF.IM_ALIGN.ENABLED is False
+def test_im_align_enabled_by_default():
+    assert swaps_optimization_cfg.PREPARE_DICT.REF.IM_ALIGN.ENABLED is True

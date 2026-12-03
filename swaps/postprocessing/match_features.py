@@ -546,6 +546,7 @@ class ZeroShiftLookup:
 
 
 def forced_shift_source(processing_kwargs: dict | None) -> str:
+    # missing key = kwargs predating shift_source, i.e. table runs
     source = (processing_kwargs or {}).get("broad_alignment", {}).get("shift_source", "table")
     if source not in ("table", "zero"):
         raise ValueError(

@@ -22,8 +22,15 @@ def _kwargs(enabled=True, source="table", max_deviation=0, fracs=(), align_image
     }
 
 
-def test_shift_source_default_is_table():
-    assert swaps_optimization_cfg.MATCH_FEATURES_KWARGS.broad_alignment.shift_source == "table"
+def test_production_default_is_zero_shift_with_run_windows():
+    cfg = swaps_optimization_cfg
+    assert cfg.MATCH_FEATURES_KWARGS.broad_alignment.shift_source == "zero"
+    assert cfg.PREPARE_DICT.REF.RT_ALIGN.ENABLED and cfg.PREPARE_DICT.REF.IM_ALIGN.ENABLED
+    assert cfg.MATCH_FEATURES_KWARGS.template_match_rt_pad_frac == 0.5
+
+
+def test_missing_shift_source_key_falls_back_to_table():
+    # kwargs from effective configs written before shift_source existed were table runs
     assert forced_shift_source({}) == "table"
 
 
