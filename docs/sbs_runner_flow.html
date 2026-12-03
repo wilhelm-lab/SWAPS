@@ -500,7 +500,7 @@ flowchart TD
 
   <div class="callout">
     <span class="callout-mark">⚠</span>
-    <div><b>--from-fdr</b> skips Prepare Dictionary, Scan-Wise Activation, and Feature-Feature Match entirely, re-reading <code>matches_target/decoy.parquet</code> and <code>pp_*.parquet</code> from the existing <code>quant_dir</code>. It re-enters the graph at <b>FDR control entry</b> — useful for re-running FDR/DirectLFQ with a changed <code>FDR.*</code> or <code>MATCH_FEATURES_KWARGS</code> setting without recomputing matches.</div>
+    <div><b>--from-fdr</b> skips Prepare Dictionary, Scan-Wise Activation, and Feature-Feature Match entirely, re-reading <code>matches_target/decoy.parquet</code> and <code>pp_*.parquet</code> from the existing <code>quant_dir</code>. It re-enters the graph at <b>FDR control entry</b> — useful for re-running FDR/DirectLFQ with a changed <code>FDR.*</code> or <code>MATCH_FEATURES_KWARGS</code> setting without recomputing matches. The cached Percolator inputs (<code>percolator_input.tsv</code>, <code>percolator_train_input.tsv</code>, <code>percolator_train_weights.txt</code>) are rebuilt in place, so a changed feature set takes effect; a full run reuses them if present.</div>
   </div>
 
   <h2><span class="stage-no">01</span>Global setup</h2>

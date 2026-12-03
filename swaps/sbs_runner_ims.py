@@ -879,6 +879,7 @@ def run_fdr_control_onwards(
     pp_reference: pd.DataFrame,
     pp_match_target: pd.DataFrame,
     pp_match_decoy: pd.DataFrame,
+    refresh_percolator_input: bool = False,
 ):
     """Run FDR control, DirectLFQ quantification, and result analysis.
 
@@ -968,6 +969,7 @@ def run_fdr_control_onwards(
                         test_fdr=cfg.FDR.TEST,
                         work_dir=os.path.join(quant_dir, base_dir_name),
                         post_processing=post_processing,
+                        refresh_input=refresh_percolator_input,
                         decoy_col="Decoy",
                         filename_col="matched_run",
                         peptide_col="Sequence",
@@ -1144,6 +1146,8 @@ def run_from_fdr_control(config_path: str):
         pp_reference,
         pp_match_target,
         pp_match_decoy,
+        # cached percolator inputs predate whatever FDR/feature setting is being rerun
+        refresh_percolator_input=True,
     )
 
 

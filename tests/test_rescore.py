@@ -387,6 +387,31 @@ class TestBrewWithPercolator:
         assert (tmp_path / "percolator_input.tsv").exists()
 
 
+    def test_cached_input_reused_unless_refresh(self, percolator_input_df, tmp_path):
+        stale = tmp_path / "percolator_input.tsv"
+        stale.write_text("stale\n")
+        with patch("postprocessing.rescore.subprocess.run", side_effect=_make_mock_run(tmp_path)):
+            brew_with_percolator(percolator_input_df, feature_cols=["feature1", "feature2"],
+                                 work_dir=str(tmp_path))
+        assert stale.read_text() == "stale\n"
+        with patch("postprocessing.rescore.subprocess.run", side_effect=_make_mock_run(tmp_path)):
+            brew_with_percolator(percolator_input_df, feature_cols=["feature1", "feature2"],
+                                 work_dir=str(tmp_path), refresh_input=True)
+        assert "feature1" in stale.read_text()
+
+    def test_refresh_retrains_static_weights(self, percolator_input_df, tmp_path):
+        train_df = percolator_input_df.iloc[:10]
+        (tmp_path / "percolator_train_input.tsv").write_text("stale\n")
+        (tmp_path / "percolator_train_weights.txt").write_text("stale\n")
+        with patch(
+            "postprocessing.rescore.subprocess.run", side_effect=_make_mock_run(tmp_path)
+        ) as mock_run:
+            brew_with_percolator(percolator_input_df, feature_cols=["feature1", "feature2"],
+                                 work_dir=str(tmp_path), train_df=train_df, refresh_input=True)
+        assert mock_run.call_count == 2
+        assert "feature1" in (tmp_path / "percolator_train_input.tsv").read_text()
+
+
 class TestBrewWithPercolatorStaticModel:
     """train_df realizes Percolator's own static-model mechanism: train on a
     restricted pool (--weights), freeze, score the full population (--static

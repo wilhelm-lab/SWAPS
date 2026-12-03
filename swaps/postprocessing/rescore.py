@@ -359,6 +359,7 @@ def brew_with_percolator(
     work_dir: Optional[str] = None,
     post_processing: str = "mix-max",
     train_df: pd.DataFrame | None = None,
+    refresh_input: bool = False,
     **kwargs,
 ):
     """
@@ -381,7 +382,7 @@ def brew_with_percolator(
     post_processing : str, optional
         Percolator post-processing method for assigning q-values/PEPs: "tdc"
         (target-decoy competition, passed as -Y) or "mix-max" (passed as -y).
-        Default: "tdc".
+        Default: "mix-max".
     train_df : pandas.DataFrame, optional
         If given, restricts training to this (typically trusted-pool) subset instead
         of `peptide_info_dataframe`, using Percolator's own static-model mechanism:
@@ -392,6 +393,10 @@ def brew_with_percolator(
         confident/large pool, freeze, apply to the full population) instead of
         retraining per-population. `peptide_info_dataframe` is always the scored
         population; `train_df` (when given) is only the training population.
+    refresh_input : bool, optional
+        Rewrite percolator_input.tsv (and the train input + weights) even if they
+        exist in work_dir. Default False reuses them as a cache; set it when the
+        features may have changed since they were written.
     **kwargs
         Forwarded to prepare_percolator_input (e.g. feature_cols, decoy_col, peptide_col).
 
@@ -418,7 +423,7 @@ def brew_with_percolator(
     psms_path = os.path.join(work_dir, "percolator_psms.tsv")
     decoy_psms_path = os.path.join(work_dir, "percolator_decoy_psms.tsv")
 
-    if not os.path.exists(input_path):
+    if refresh_input or not os.path.exists(input_path):
         pin_df = prepare_percolator_input(peptide_info_dataframe, **kwargs)
         pin_df.to_csv(input_path, sep="\t", index=False)
 
@@ -433,10 +438,10 @@ def brew_with_percolator(
     if train_df is not None:
         train_input_path = os.path.join(work_dir, "percolator_train_input.tsv")
         weights_path = os.path.join(work_dir, "percolator_train_weights.txt")
-        if not os.path.exists(train_input_path):
+        if refresh_input or not os.path.exists(train_input_path):
             train_pin_df = prepare_percolator_input(train_df, **kwargs)
             train_pin_df.to_csv(train_input_path, sep="\t", index=False)
-        if not os.path.exists(weights_path):
+        if refresh_input or not os.path.exists(weights_path):
             train_cmd = [
                 "percolator",
                 _PERCOLATOR_POST_PROCESSING_FLAGS[post_processing],
