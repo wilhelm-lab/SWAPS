@@ -35,6 +35,8 @@ pytest -m integration
 pytest --cov=swaps --cov-report=html
 ```
 
+**Slurm submission:** jobs are submitted from the home directory, so always give `sbatch` commands with absolute paths, e.g. `sbatch /cmnfs/proj/ORIGINS/protMSD/maxquant/ScanByScan/slurm_scripts/<script>.sh`, never `sbatch slurm_scripts/<script>.sh`.
+
 ## Architecture & Data Flow
 
 The pipeline runs in six sequential stages, each checkpointing results to disk:
