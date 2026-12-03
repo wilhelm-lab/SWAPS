@@ -72,12 +72,14 @@ def test_table_source_feature_cols_unchanged():
     ]
 
 
-def test_zero_source_drops_constant_shift_cols():
-    cols = sbs_runner_ims._select_fdr_feature_cols(_kwargs(source="zero", fracs=[0.1]))
-    assert not SHIFT_COLS & set(cols)
-    assert not {"rt_shift_frac_0.1", "im_shift_frac_0.1"} & set(cols)
-    assert {"delta_shift_rt", "delta_shift_im", "template_matching_score",
-            "delta_shift_rt_frac_0.1", "template_matching_score_frac_0.1"} <= set(cols)
+def test_zero_source_uses_delta_shift_instead_of_raw_shift():
+    # under zero, rt/im_shift == delta_shift_rt/im; only the delta form is kept
+    zero = sbs_runner_ims._select_fdr_feature_cols(_kwargs(source="zero", fracs=[0.1]))
+    table = sbs_runner_ims._select_fdr_feature_cols(_kwargs(source="table", fracs=[0.1]))
+    dropped = {"rt_shift", "im_shift", "rt_shift_frac_0.1", "im_shift_frac_0.1"}
+    assert not dropped & set(zero)
+    assert zero == [c for c in table if c not in dropped]
+    assert {"rt_shift_abs_scaled", "im_shift_abs_scaled", "delta_shift_rt", "delta_shift_im"} <= set(zero)
 
 
 def test_zero_source_with_local_refinement_keeps_shift_cols():

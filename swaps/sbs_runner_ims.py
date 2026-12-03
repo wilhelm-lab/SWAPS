@@ -640,9 +640,6 @@ def _select_fdr_feature_cols(processing_kwargs: dict) -> list:
         and bool(_broad_alignment_cfg.get("enabled", False))
         and int(_broad_alignment_cfg.get("max_deviation", 5)) == 0
     )
-    # shift_source='zero' + forced rescore: every shift is (0, 0), so the
-    # shift columns are constant; delta_shift_* carries the free-search offset
-    _keep_shift_cols = not (_forced_rescore and forced_shift_source(processing_kwargs) == "zero")
     _base_feature_cols = [
         "sift_similarities",
         "zernike_similarities",
@@ -656,14 +653,20 @@ def _select_fdr_feature_cols(processing_kwargs: dict) -> list:
         # alignment skipped: shift always (0,0), score a fixed 0.0 sentinel
         return _base_feature_cols
 
+    # rt/im_shift = |free_ref - free_match|; under shift_source=zero the forced
+    # shift and the reference's free shift are both 0, so delta_shift_* carries
+    # the identical value -- keep only delta_shift_* there (_abs_scaled stays,
+    # it is the per-run-pair z-score, not a duplicate)
+    _dedup_shift = _forced_rescore and forced_shift_source(processing_kwargs) == "zero"
+
     def _shift_cols(tag: str = "") -> list:
-        return [f"rt_shift{tag}", f"im_shift{tag}"] if _keep_shift_cols else []
+        return [] if _dedup_shift else [f"rt_shift{tag}", f"im_shift{tag}"]
 
     def _delta_cols(tag: str = "") -> list:
         return [f"delta_shift_rt{tag}", f"delta_shift_im{tag}", f"delta_template_matching_score{tag}"]
 
     _feature_cols = (
-        (["im_shift_abs_scaled", "rt_shift_abs_scaled"] if _keep_shift_cols else [])
+        ["im_shift_abs_scaled", "rt_shift_abs_scaled"]
         + _shift_cols()
         + ["template_matching_score"]
         + _base_feature_cols
