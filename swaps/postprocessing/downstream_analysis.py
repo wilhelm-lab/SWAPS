@@ -21,6 +21,7 @@ import warnings
 from dataclasses import dataclass
 
 import matplotlib.colors as mcolors
+import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -829,7 +830,7 @@ def plot_fold_change_null_distribution(threshold: FoldChangeThreshold, ax=None):
     ax.set_ylabel("density")
     ax_cdf.set_ylabel("CDF")
     ax.set_title(
-        f"n_reps={threshold.n_reps}, CV={threshold.cv:.2f}, "
+        f"n_reps={threshold.n_reps}, CV={threshold.cv:.2f}, \n"
         f"{int(threshold.ci * 100)}% CI log2FC=({threshold.log2fc_ci[0]:.2f}, {threshold.log2fc_ci[1]:.2f})"
     )
     return ax
@@ -985,10 +986,60 @@ def plot_paired_correlation_heatmap(
     return ax
 
 
+_DE_OVERLAP_CATEGORIES = ("shared", "a_only", "b_only", "tool_flipped_sign")
+
+
+def list_pairwise_de_proteins(
+    pairwise_a: pd.DataFrame,
+    pairwise_b: pd.DataFrame,
+    padj_threshold: float = 0.05,
+    include_sign: bool = True,
+) -> pd.DataFrame:
+    """
+    One row per (region pair, protein) significant (``padj < padj_threshold``)
+    in at least one of two :func:`pairwise_ttests_across_groups` results, with
+    both tools' ``log2fc`` / ``padj`` (NaN if the protein is absent from a
+    tool's table, non-significant values kept).
+
+    ``category`` is ``shared``, ``a_only``, ``b_only`` or, when
+    ``include_sign`` and both tools are significant with opposite ``log2fc``
+    sign, ``tool_flipped_sign``.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``group_a, group_b, protein, category, log2fc_a, padj_a,
+        log2fc_b, padj_b``.
+    """
+    keys = ["group_a", "group_b", "protein"]
+    cols = keys + ["log2fc", "padj"]
+    merged = pairwise_a[cols].merge(
+        pairwise_b[cols], on=keys, how="outer", suffixes=("_a", "_b")
+    )
+    sig_a = (merged["padj_a"] < padj_threshold).to_numpy()
+    sig_b = (merged["padj_b"] < padj_threshold).to_numpy()
+    merged = merged.loc[sig_a | sig_b].copy()
+    sig_a, sig_b = sig_a[sig_a | sig_b], sig_b[sig_a | sig_b]
+
+    category = np.select(
+        [sig_a & sig_b, sig_a], ["shared", "a_only"], default="b_only"
+    ).astype(object)
+    if include_sign:
+        flipped = (sig_a & sig_b) & (
+            np.sign(merged["log2fc_a"]) != np.sign(merged["log2fc_b"])
+        ).to_numpy()
+        category[flipped] = "tool_flipped_sign"
+    merged["category"] = category
+    return merged[
+        keys + ["category", "log2fc_a", "padj_a", "log2fc_b", "padj_b"]
+    ].sort_values(keys).reset_index(drop=True)
+
+
 def compute_pairwise_de_overlap(
     pairwise_a: pd.DataFrame,
     pairwise_b: pd.DataFrame,
     padj_threshold: float = 0.05,
+    include_sign: bool = False,
 ) -> pd.DataFrame:
     """
     Per region-pair overlap of significant (``padj < padj_threshold``)
@@ -999,36 +1050,85 @@ def compute_pairwise_de_overlap(
     ----------
     pairwise_a, pairwise_b : pd.DataFrame
         ``RegionDEAResult.pairwise_results`` from two pipelines.
+    include_sign : bool
+        If True, a protein significant in both pipelines counts as shared
+        only when ``log2fc`` has the same sign; otherwise it is counted in
+        ``n_tool_flipped_sign`` (and in neither ``*_only`` column). Use
+        :func:`list_pairwise_de_proteins` for the protein-level table.
 
     Returns
     -------
     pd.DataFrame
         Indexed by ``(group_a, group_b)``, columns ``n_shared``,
-        ``n_a_only``, ``n_b_only``.
+        ``n_a_only``, ``n_b_only``, ``n_tool_flipped_sign`` (always 0 unless
+        ``include_sign``).
     """
+    listed = list_pairwise_de_proteins(
+        pairwise_a, pairwise_b, padj_threshold, include_sign
+    )
+    counts = (
+        listed.groupby(["group_a", "group_b"])["category"]
+        .value_counts()
+        .unstack(fill_value=0)
+        .reindex(columns=list(_DE_OVERLAP_CATEGORIES), fill_value=0)
+    )
+    counts.columns = [f"n_{c}" for c in counts.columns]
+    return counts
 
-    def _sig_sets(df: pd.DataFrame) -> pd.Series:
-        sig = df.loc[df["padj"] < padj_threshold]
-        return sig.groupby(["group_a", "group_b"])["protein"].apply(set)
 
-    sets_a = _sig_sets(pairwise_a)
-    sets_b = _sig_sets(pairwise_b)
-    pairs = sorted(set(sets_a.index) | set(sets_b.index))
-
-    records = []
-    for group_a, group_b in pairs:
-        set_a = sets_a.get((group_a, group_b), set())
-        set_b = sets_b.get((group_a, group_b), set())
-        records.append(
-            {
-                "group_a": group_a,
-                "group_b": group_b,
-                "n_shared": len(set_a & set_b),
-                "n_a_only": len(set_a - set_b),
-                "n_b_only": len(set_b - set_a),
-            }
+def plot_diverging_overlap_bars(
+    ax,
+    labels,
+    n_shared,
+    n_a_only,
+    n_b_only,
+    label_a: str,
+    label_b: str,
+    color_a: str,
+    color_b: str,
+    ylabel: str,
+    n_flipped=None,
+):
+    """
+    Diverging stacked bar shared by the overlap plots: shared (blend of
+    ``color_a``/``color_b``) with the ``label_a``-only count stacked on top,
+    and the ``label_b``-only count as a negative bar. If ``n_flipped`` is
+    given, a hatched grey segment (significant in both tools but opposite
+    sign) is stacked above the ``label_a``-only count. Draws the zero line,
+    category ticks, y label and the legend (upper right, outside the axes).
+    Returns the bar x positions.
+    """
+    shared_color = mcolors.to_hex(
+        np.mean([mcolors.to_rgb(color_a), mcolors.to_rgb(color_b)], axis=0)
+    )
+    x = np.arange(len(labels))
+    ax.bar(x, n_shared, color=shared_color, edgecolor="black", label="Shared")
+    ax.bar(
+        x,
+        n_a_only,
+        bottom=n_shared,
+        color=color_a,
+        edgecolor="black",
+        label=f"{label_a} only",
+    )
+    if n_flipped is not None and np.any(np.asarray(n_flipped) > 0):
+        ax.bar(
+            x,
+            n_flipped,
+            bottom=np.asarray(n_shared) + np.asarray(n_a_only),
+            color="lightgrey",
+            edgecolor="black",
+            hatch="//",
+            label="Tool flipped sign",
         )
-    return pd.DataFrame(records).set_index(["group_a", "group_b"])
+    ax.bar(x, -np.asarray(n_b_only), color=color_b, edgecolor="black", label=f"{label_b} only")
+    ax.axhline(0, color="black", linewidth=0.8)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
+    ax.set_xlim(-0.6, len(x) - 0.4)
+    ax.set_ylabel(ylabel)
+    ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left")
+    return x
 
 
 def plot_pairwise_de_overlap(
@@ -1054,7 +1154,10 @@ def plot_pairwise_de_overlap(
 
     Region pairs are sorted by total unique DE proteins (``n_shared +
     n_a_only + n_b_only``, i.e. the union of either pipeline's significant
-    calls) descending, and pairs below ``min_unique_de`` are dropped.
+    calls) descending, and pairs below ``min_unique_de`` are dropped. If the
+    overlap has sign-flipped proteins (``compute_pairwise_de_overlap(...,
+    include_sign=True)``), they are drawn as a hatched grey segment on top and
+    included in the unique count.
 
     Parameters
     ----------
@@ -1064,7 +1167,14 @@ def plot_pairwise_de_overlap(
     fig_name_suffix : str
         Appended to the saved filename (only used when ``fig_dir`` is given).
     """
-    total_unique = overlap["n_shared"] + overlap["n_a_only"] + overlap["n_b_only"]
+    if "n_tool_flipped_sign" not in overlap:
+        overlap = overlap.assign(n_tool_flipped_sign=0)
+    total_unique = (
+        overlap["n_shared"]
+        + overlap["n_a_only"]
+        + overlap["n_b_only"]
+        + overlap["n_tool_flipped_sign"]
+    )
     overlap = overlap.loc[total_unique >= min_unique_de]
     overlap = overlap.loc[
         total_unique.loc[overlap.index].sort_values(ascending=False).index
@@ -1073,32 +1183,14 @@ def plot_pairwise_de_overlap(
     if ax is None:
         _, ax = plt.subplots(figsize=(max(8, 0.6 * len(overlap) + 2), 5))
 
-    shared_color = mcolors.to_hex(
-        np.mean([mcolors.to_rgb(color_a), mcolors.to_rgb(color_b)], axis=0)
-    )
     labels = [f"{a} vs {b}" for a, b in overlap.index]
-    x = np.arange(len(overlap))
-
-    ax.bar(
-        x, overlap["n_shared"], color=shared_color, edgecolor="black", label="Shared"
-    )
-    ax.bar(
-        x,
-        overlap["n_a_only"],
-        bottom=overlap["n_shared"],
-        color=color_a,
-        edgecolor="black",
-        label=f"{label_a} only",
-    )
-    ax.bar(
-        x,
-        -overlap["n_b_only"],
-        color=color_b,
-        edgecolor="black",
-        label=f"{label_b} only",
+    x = plot_diverging_overlap_bars(
+        ax, labels, overlap["n_shared"], overlap["n_a_only"], overlap["n_b_only"],
+        label_a, label_b, color_a, color_b, ylabel="# significant proteins",
+        n_flipped=overlap["n_tool_flipped_sign"],
     )
 
-    top = overlap["n_shared"] + overlap["n_a_only"]
+    top = overlap["n_shared"] + overlap["n_a_only"] + overlap["n_tool_flipped_sign"]
     more_a = overlap["n_a_only"] > overlap["n_b_only"]
     for xi, yi, flag in zip(x, top, more_a):
         if flag:
@@ -1108,11 +1200,6 @@ def plot_pairwise_de_overlap(
     n_total = len(overlap)
     pct_plus = 100 * n_plus / n_total if n_total else 0.0
 
-    ax.axhline(0, color="black", linewidth=0.8)
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=30, ha="right")
-    ax.set_xlim(-0.6, len(x) - 0.4)
-    ax.set_ylabel("# significant proteins")
     ax.set_title(title or f"Region-pair DE overlap: {label_a} vs {label_b}")
     ax.text(
         1.0,
@@ -1123,7 +1210,6 @@ def plot_pairwise_de_overlap(
         va="bottom",
         fontsize=9,
     )
-    ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left")
 
     if fig_dir is not None:
         fig = ax.figure
@@ -1138,9 +1224,252 @@ def plot_pairwise_de_overlap(
     return ax
 
 
+def summarize_anova_effect_size(
+    dea_result: RegionDEAResult,
+    group_col: str = "region",
+    min_valid_per_group: int = 2,
+    padj_threshold: float = 0.05,
+) -> pd.Series:
+    """
+    How large are the group differences behind the ANOVA calls? For every
+    testable protein, the effect size is the range (max - min) of the group
+    means of log2 intensity over the groups that pass the presence filter
+    (the same groups the ANOVA uses; ``min_valid_per_group`` must match the
+    DEA run). Reports the share of proteins with ``anova_padj <
+    padj_threshold`` and the range distribution of significant vs
+    non-significant proteins (range of 1 = 2-fold).
+    """
+    stats_by_group = _group_stats(
+        dea_result.imputed_intensities,
+        dea_result.sample_info,
+        group_col,
+        presence_mask=dea_result.normalized_intensities.notna(),
+        min_valid_per_group=min_valid_per_group,
+    )
+    means = pd.DataFrame(
+        {g: s["mean"] for g, s in stats_by_group.items()},
+        index=dea_result.imputed_intensities.index,
+    )
+    n_groups = (pd.DataFrame({g: s["n"] >= 2 for g, s in stats_by_group.items()}, index=means.index)).sum(axis=1)
+    mean_range = means.max(axis=1) - means.min(axis=1)
+
+    anova = dea_result.anova_results
+    tested = anova["anova_padj"].notna()
+    sig = anova["anova_padj"] < padj_threshold
+    range_sig = mean_range[sig]
+    return pd.Series(
+        {
+            "quantified proteins": len(anova),
+            "testable proteins": int(tested.sum()),
+            f"anova_padj<{padj_threshold}": int(sig.sum()),
+            "% of testable": 100 * sig.sum() / tested.sum(),
+            "median groups per testable protein": n_groups[tested].median(),
+            "median group-mean range, significant (log2)": range_sig.median(),
+            "IQR low (log2)": range_sig.quantile(0.25),
+            "IQR high (log2)": range_sig.quantile(0.75),
+            "significant with range >= 1 (%)": 100 * (range_sig >= 1).mean(),
+            "median group-mean range, non-significant (log2)": mean_range[tested & ~sig].median(),
+        }
+    )
+
+
+@dataclass
+class PermutationNullResult:
+    """Outputs of :func:`permutation_null_pairwise_de`."""
+
+    summary: pd.DataFrame
+    null_p_values: np.ndarray
+    observed_p_values: np.ndarray
+
+
+_FP_THRESHOLDS = (0.05, 0.01, 0.001)
+
+
+def permutation_null_pairwise_de(
+    dea_result: RegionDEAResult,
+    group_col: str = "region",
+    n_permutations: int = 10,
+    min_valid_per_group: int = 2,
+    moderate: bool = True,
+    alpha: float = 0.05,
+    random_state: int | None = 0,
+) -> PermutationNullResult:
+    """
+    Empirical false-positive control for the pairwise region DE: shuffle the
+    group labels across samples (group sizes preserved), re-run the exact
+    same pairwise test, and count how many calls survive. Any call under
+    shuffled labels is a false positive, so this checks whether the tool's
+    p-values are calibrated (uniform under the null) and gives an empirical
+    FDR estimate (null calls / observed calls at ``alpha``).
+
+    Labels are shuffled over all samples because region groups have only
+    2-3 replicates, too few to split into pseudo-groups within a region.
+    Real regional signal that leaks into permuted groups inflates their
+    variance, so this is, if anything, conservative.
+
+    Parameters
+    ----------
+    dea_result : RegionDEAResult
+        Output of :func:`run_region_differential_expression`; its imputed
+        (or raw-log) intensities and presence mask are reused as is.
+    min_valid_per_group, moderate : int, bool
+        Must match the values used for the observed run, so null and
+        observed tests are identical apart from the labels.
+    n_permutations : int
+        Number of label shuffles.
+
+    Returns
+    -------
+    PermutationNullResult
+        ``summary`` has one row per run (``observed``, ``perm_1``, ...) with
+        test counts, the fraction of raw p below 0.05/0.01/0.001 and the
+        number of rows / proteins with ``padj < alpha``.
+    """
+    values = dea_result.imputed_intensities
+    presence_mask = dea_result.normalized_intensities.notna()
+    sample_info = dea_result.sample_info
+    rng = np.random.default_rng(random_state)
+
+    def _run(info: pd.DataFrame) -> pd.DataFrame:
+        return pairwise_ttests_across_groups(
+            values,
+            info,
+            group_col=group_col,
+            presence_mask=presence_mask,
+            min_valid_per_group=min_valid_per_group,
+            moderate=moderate,
+        ).dropna(subset=["p_value"])
+
+    observed = _run(sample_info)
+    rows = {"observed": _summarize_calls(observed, alpha)}
+    null_p = []
+    for i in range(1, n_permutations + 1):
+        permuted = sample_info.copy()
+        permuted[group_col] = rng.permutation(sample_info[group_col].to_numpy())
+        null = _run(permuted)
+        rows[f"perm_{i}"] = _summarize_calls(null, alpha)
+        null_p.append(null["p_value"].to_numpy())
+
+    return PermutationNullResult(
+        summary=pd.DataFrame(rows).T,
+        null_p_values=np.concatenate(null_p),
+        observed_p_values=observed["p_value"].to_numpy(),
+    )
+
+
+def summarize_permutation_null(
+    results: dict[str, PermutationNullResult],
+) -> pd.DataFrame:
+    """
+    One row per method: observed vs permuted significant-call counts, the
+    empirical FDR estimate (mean null calls / observed calls) and the mean
+    false-positive rate at raw-p thresholds 0.05 / 0.01 / 0.001 (nominal
+    rates are the thresholds themselves).
+    """
+    rows = {}
+    for name, res in results.items():
+        obs = res.summary.loc["observed"]
+        null = res.summary.drop(index="observed")
+        rows[name] = {
+            "tests": obs["tests"],
+            "observed padj-sig rows": obs["n_padj_sig"],
+            "null padj-sig rows (mean)": null["n_padj_sig"].mean(),
+            "null padj-sig rows (max)": null["n_padj_sig"].max(),
+            "empirical FDR": null["n_padj_sig"].mean() / max(obs["n_padj_sig"], 1),
+            **{f"null FPR p<{t}": null[f"frac_p<{t}"].mean() for t in _FP_THRESHOLDS},
+        }
+    return pd.DataFrame(rows).T
+
+
+def plot_permutation_null(
+    results: dict[str, PermutationNullResult],
+    fig_dir: str | None = None,
+    fig_name_suffix: str = "",
+    colors: dict[str, str] | None = None,
+    axes=None,
+):
+    """
+    Three panels from :func:`permutation_null_pairwise_de`: null p-value
+    histogram (flat = calibrated), false-positive rate at raw-p thresholds
+    against the nominal rate, and observed vs permuted ``padj``-significant
+    rows. ``colors`` maps each result name to its colour; with it, observed
+    bars are solid and shuffled bars hatched in the result's colour (without
+    it: matplotlib cycle, gray observed / red shuffled). ``axes`` (three Axes) draws into an
+    existing figure, skipping layout and saving. Returns the figure.
+    """
+    own_fig = axes is None
+    if own_fig:
+        fig, axes = plt.subplots(1, 3, figsize=(19, 5))
+    else:
+        fig = axes[0].figure
+    width = 0.8 / len(results)
+
+    for k, (name, res) in enumerate(results.items()):
+        color = colors[name] if colors else None
+        axes[0].hist(
+            res.null_p_values, bins=20, range=(0, 1), density=True,
+            histtype="step", lw=2, label=name, color=color,
+        )
+        null = res.summary.drop(index="observed")
+        pos = np.arange(len(_FP_THRESHOLDS)) + k * width
+        axes[1].bar(
+            pos, [null[f"frac_p<{t}"].mean() for t in _FP_THRESHOLDS],
+            width, label=name, color=color,
+        )
+        obs = res.summary.loc["observed", "n_padj_sig"]
+        axes[2].bar(2 * k, obs, 0.8, color=color or "gray", edgecolor="black" if color else None)
+        axes[2].bar(
+            2 * k + 1, null["n_padj_sig"].mean(), 0.8,
+            yerr=[[null["n_padj_sig"].mean() - null["n_padj_sig"].min()],
+                  [null["n_padj_sig"].max() - null["n_padj_sig"].mean()]],
+            color=color or "tab:red", hatch="//" if color else None,
+            edgecolor="black" if color else None,
+        )
+
+    axes[0].axhline(1.0, color="k", ls="--", lw=1)
+    axes[0].set(xlabel="raw p-value (shuffled labels)", ylabel="density",
+                title="Null p-value histogram")
+    axes[1].set_xticks(np.arange(len(_FP_THRESHOLDS)) + (len(results) - 1) * width / 2)
+    axes[1].set_xticklabels([f"p<{t}" for t in _FP_THRESHOLDS])
+    for i, t in enumerate(_FP_THRESHOLDS):
+        axes[1].hlines(t, i - width / 2, i - width / 2 + 0.8, color="k", ls="--", lw=1)
+    axes[1].set(yscale="log", ylabel="false-positive rate",
+                title="Null FPR (dashed = nominal)")
+    axes[2].set_xticks(np.arange(2 * len(results)))
+    axes[2].set_xticklabels(
+        [f"{n}\n{kind}" for n in results for kind in ("observed", "shuffled")]
+    )
+    axes[2].set(yscale="log", ylabel="# rows with padj<0.05",
+                title="Calls under real vs shuffled labels")
+    axes[0].legend(frameon=False)
+    if not own_fig:
+        return fig
+    plt.tight_layout()
+
+    if fig_dir is not None:
+        os.makedirs(fig_dir, exist_ok=True)
+        for ext in ("png", "svg"):
+            fig.savefig(
+                os.path.join(fig_dir, f"permutation_null{fig_name_suffix}.{ext}"),
+                dpi=300, bbox_inches="tight",
+            )
+    return fig
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _summarize_calls(pairwise: pd.DataFrame, alpha: float) -> dict[str, float]:
+    """Counts of tests and significant calls in a pairwise table without NaN p-values."""
+    sig = pairwise["padj"] < alpha
+    return {
+        "tests": len(pairwise),
+        **{f"frac_p<{t}": (pairwise["p_value"] < t).mean() for t in _FP_THRESHOLDS},
+        "n_padj_sig": int(sig.sum()),
+        "n_sig_proteins": pairwise.loc[sig, "protein"].nunique(),
+    }
 
 
 def _group_stats(
