@@ -413,7 +413,7 @@ class TestFdrTrainingDataMethodConfig:
         assert cfg.FDR.METHOD == [{"TRAINING_DATA": "All", "METHOD": "semi-supervised"}]
 
     def test_default_post_processing(self, cfg):
-        assert cfg.FDR.POST_PROCESSING == ["tdc"]
+        assert cfg.FDR.POST_PROCESSING == ["mix-max"]
 
     def test_trusted_pool_keys_flat_on_fdr(self, cfg):
         assert cfg.FDR.DECOY_TARGET_RATIO == 1.0

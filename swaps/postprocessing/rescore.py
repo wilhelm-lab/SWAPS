@@ -357,7 +357,7 @@ def brew_with_percolator(
     train_fdr: float = 0.1,
     test_fdr: float = 0.1,
     work_dir: Optional[str] = None,
-    post_processing: str = "tdc",
+    post_processing: str = "mix-max",
     train_df: pd.DataFrame | None = None,
     **kwargs,
 ):
