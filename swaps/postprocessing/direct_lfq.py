@@ -379,8 +379,13 @@ def plot_protein_quant(
     cond_B_keyword: str = "HYE124_B",
     min_valid_per_cond: int = 2,
     axes: Optional[tuple] = None,
+    trend_quantile_range: tuple[float, float] = (0.01, 0.99),
 ):
     """Per-organism count bar | log2 ratio vs intensity scatter (+LOWESS) | ratio density.
+
+    ``trend_quantile_range``: each organism's LOWESS line is fitted on all its points but
+    drawn only between these intensity quantiles, so a handful of extreme-intensity
+    points can't bend its ends.
 
     ``axes``: (ax_bar, ax_scatter, ax_kde) to draw into existing axes (e.g. a
     multi-panel figure) instead of a new figure -- any of them may be None to skip
@@ -468,6 +473,8 @@ def plot_protein_quant(
         smoothed = lowess(
             sub["ratio"].values, x, frac=0.3, it=0, delta=delta
         )
+        lo, hi = np.quantile(x, trend_quantile_range)
+        smoothed = smoothed[(smoothed[:, 0] >= lo) & (smoothed[:, 0] <= hi)]
         ax_scatter.plot(
             smoothed[:, 0],
             smoothed[:, 1],
