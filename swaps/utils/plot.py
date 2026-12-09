@@ -1,6 +1,6 @@
 import logging
 import os
-from typing import List, Set, Union, Literal, Optional
+from typing import Callable, List, Set, Union, Literal, Optional
 
 import matplotlib.pyplot as plt
 from matplotlib import colormaps, patches  # type: ignore
@@ -2200,6 +2200,57 @@ def plot_match_type_comparison(
     return fig, ax
 
 
+MATCH_TYPE_CORR_CONDITIONS = ["MS/MS – MS/MS", "MS/MS – MBR", "MBR – MBR", "All Quantified"]
+
+
+def pairwise_intensity_corrs_by_match_type(
+    df: pd.DataFrame,
+    *,
+    match_type_col_keyword: str = "Match Type",
+    int_col_keyword: str = "Intensity",
+    mbr_label: str = "MBR",
+    unmatched_label: str = "unmatched",
+    min_rows: int = 10,
+    pair_filter: Optional[Callable[[str, str], bool]] = None,
+) -> tuple[dict[str, list[float]], dict[str, list[int]]]:
+    """Pearson r of log2 intensities for every run pair, per MATCH_TYPE_CORR_CONDITIONS entry
+    (see plot_intensity_correlation_by_match_type). *pair_filter(mt_col_i, mt_col_j)* keeps
+    only the run pairs it returns True for (default: all C(n_runs, 2) pairs). Returns
+    ({condition: [r per pair]}, {condition: [n rows per pair]}), pairs with < *min_rows* skipped."""
+    from itertools import combinations
+
+    runs = []
+    for mt_col in [c for c in df.columns if match_type_col_keyword in c]:
+        int_col = mt_col.replace(match_type_col_keyword, int_col_keyword)
+        if int_col in df.columns:
+            runs.append((mt_col, int_col))
+
+    corrs: dict[str, list[float]] = {k: [] for k in MATCH_TYPE_CORR_CONDITIONS}
+    counts: dict[str, list[int]] = {k: [] for k in MATCH_TYPE_CORR_CONDITIONS}
+    for (mt_i, int_i), (mt_j, int_j) in combinations(runs, 2):
+        if pair_filter is not None and not pair_filter(mt_i, mt_j):
+            continue
+        mti, mtj, vi, vj = df[mt_i], df[mt_j], df[int_i], df[int_j]
+        ms2_i = mti.str.contains("MS/MS", na=False)
+        ms2_j = mtj.str.contains("MS/MS", na=False)
+        mbr_i = mti == mbr_label
+        mbr_j = mtj == mbr_label
+        pos = (vi > 0) & (vj > 0)
+        masks = {
+            "MS/MS – MS/MS": ms2_i & ms2_j & pos,
+            "MS/MS – MBR": ((ms2_i & mbr_j) | (mbr_i & ms2_j)) & pos,
+            "MBR – MBR": mbr_i & mbr_j & pos,
+            "All Quantified": ~(mti == unmatched_label) & ~(mtj == unmatched_label) & pos,
+        }
+        for cond, mask in masks.items():
+            n_rows = int(mask.sum())
+            if n_rows >= min_rows:
+                r, _ = stats.pearsonr(np.log2(vi[mask]), np.log2(vj[mask]))
+                corrs[cond].append(r)
+                counts[cond].append(n_rows)
+    return corrs, counts
+
+
 def plot_intensity_correlation_by_match_type(
     df_swaps: pd.DataFrame,
     df_ionquant: pd.DataFrame,
@@ -2231,59 +2282,15 @@ def plot_intensity_correlation_by_match_type(
       3. MBR – MBR     : both runs matched via MBR
       4. All identified : neither unmatched nor zero-intensity in either run
     """
-    from itertools import combinations
-
-    def _pairwise_corrs(
-        df: pd.DataFrame,
-    ) -> tuple[dict[str, list[float]], dict[str, list[int]]]:
-        mt_cols = [c for c in df.columns if match_type_col_keyword in c]
-        runs = []
-        for mt_col in mt_cols:
-            int_col = mt_col.replace(match_type_col_keyword, int_col_keyword)
-            if int_col in df.columns:
-                runs.append((mt_col, int_col))
-
-        condition_labels = [
-            "MS/MS – MS/MS",
-            "MS/MS – MBR",
-            "MBR – MBR",
-            "All Quantified",
-        ]
-        corrs: dict[str, list[float]] = {k: [] for k in condition_labels}
-        counts: dict[str, list[int]] = {k: [] for k in condition_labels}
-
-        for (mt_i, int_i), (mt_j, int_j) in combinations(runs, 2):
-            mti = df[mt_i]
-            mtj = df[mt_j]
-            vi = df[int_i]
-            vj = df[int_j]
-
-            ms2_i = mti.str.contains("MS/MS", na=False)
-            ms2_j = mtj.str.contains("MS/MS", na=False)
-            mbr_i = mti == mbr_label
-            mbr_j = mtj == mbr_label
-            pos = (vi > 0) & (vj > 0)
-
-            masks = {
-                "MS/MS – MS/MS": ms2_i & ms2_j & pos,
-                "MS/MS – MBR": ((ms2_i & mbr_j) | (mbr_i & ms2_j)) & pos,
-                "MBR – MBR": mbr_i & mbr_j & pos,
-                "All Quantified": ~(mti == unmatched_label)
-                & ~(mtj == unmatched_label)
-                & pos,
-            }
-            for cond, mask in masks.items():
-                sub_i = vi[mask]
-                sub_j = vj[mask]
-                n_rows = len(sub_i)
-                if n_rows >= min_rows:
-                    r, _ = stats.pearsonr(np.log2(sub_i), np.log2(sub_j))
-                    corrs[cond].append(r)
-                    counts[cond].append(n_rows)
-        return corrs, counts
-
-    corrs_iq, counts_iq = _pairwise_corrs(df_ionquant)
-    corrs_sw, counts_sw = _pairwise_corrs(df_swaps)
+    corr_kwargs = dict(
+        match_type_col_keyword=match_type_col_keyword,
+        int_col_keyword=int_col_keyword,
+        mbr_label=mbr_label,
+        unmatched_label=unmatched_label,
+        min_rows=min_rows,
+    )
+    corrs_iq, counts_iq = pairwise_intensity_corrs_by_match_type(df_ionquant, **corr_kwargs)
+    corrs_sw, counts_sw = pairwise_intensity_corrs_by_match_type(df_swaps, **corr_kwargs)
 
     conditions = list(corrs_iq.keys())
     n = len(conditions)
